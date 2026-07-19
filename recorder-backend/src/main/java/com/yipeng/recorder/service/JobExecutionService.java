@@ -18,6 +18,8 @@ import com.yipeng.recorder.utils.JobStatus;
 import com.yipeng.recorder.utils.JobTriggerType;
 import org.apache.commons.lang3.StringUtils;
 import org.apache.commons.lang3.exception.ExceptionUtils;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.data.domain.Page;
 import org.springframework.data.domain.Pageable;
 import org.springframework.beans.factory.annotation.Value;
@@ -35,6 +37,7 @@ import java.util.Optional;
 @Service
 public class JobExecutionService {
 
+    private static final Logger logger = LoggerFactory.getLogger(JobExecutionService.class);
     private static final int RETENTION_DAYS = 30;
     private static final int STACK_TRACE_LIMIT = 12000;
     private static final long DEFAULT_STALE_EXECUTION_SECONDS = 3600L;
@@ -137,6 +140,14 @@ public class JobExecutionService {
             ));
             return markSuccess(execution.getId(), result);
         } catch (Exception e) {
+            logger.error(
+                    "Job execution {} ({}) failed on attempt {} of {}",
+                    execution.getId(),
+                    execution.getJobKey(),
+                    execution.getAttempt(),
+                    execution.getMaxAttempts(),
+                    e
+            );
             return markFailureWithRetry(execution.getId(), e, triggeredBy);
         }
     }
@@ -271,6 +282,10 @@ public class JobExecutionService {
         execution.setErrorMessage(StringUtils.defaultIfBlank(e.getMessage(), "(no error message)"));
         execution.setStackTrace(StringUtils.left(ExceptionUtils.getStackTrace(e), STACK_TRACE_LIMIT));
         if (e instanceof JobCheckException checkException) {
+            execution.setSummary(StringUtils.defaultIfBlank(
+                    checkException.getMessage(),
+                    "Status check reported an issue."
+            ));
             execution.setDetailsJson(writeJson(checkException.getDetails()));
         }
 

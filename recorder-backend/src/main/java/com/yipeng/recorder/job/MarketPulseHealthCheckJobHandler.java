@@ -25,13 +25,15 @@ public class MarketPulseHealthCheckJobHandler implements JobHandler {
         long started = System.currentTimeMillis();
         ResponseEntity<String> response = marketPulseApiService.getMarketPulseServerStatus();
         long latencyMs = System.currentTimeMillis() - started;
-        return JobResult.of(
-                "Market Pulse health check returned HTTP " + response.getStatusCode().value(),
-                Map.of(
-                        "statusCode", response.getStatusCode().value(),
-                        "latencyMs", latencyMs,
-                        "body", response.getBody() == null ? "" : response.getBody()
-                )
+        String summary = "Market Pulse health check returned HTTP " + response.getStatusCode().value();
+        Map<String, Object> details = Map.of(
+                "statusCode", response.getStatusCode().value(),
+                "latencyMs", latencyMs,
+                "body", response.getBody() == null ? "" : response.getBody()
         );
+        if (!response.getStatusCode().is2xxSuccessful()) {
+            throw new JobCheckException(summary, details);
+        }
+        return JobResult.of(summary, details);
     }
 }

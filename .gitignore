@@ -65,6 +65,8 @@ ENV/
 *.jar
 /market_pulse/.venv/
 /market_pulse/.venv_docker/
-/market_pulse/resources/
+/market_pulse/resources/*
+!/market_pulse/resources/searxng/
+!/market_pulse/resources/searxng/settings.yml
 
 /.metals/

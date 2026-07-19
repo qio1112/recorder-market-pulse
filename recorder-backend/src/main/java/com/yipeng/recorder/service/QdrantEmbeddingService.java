@@ -39,15 +39,18 @@ public class QdrantEmbeddingService {
     private final RestTemplate restTemplate;
     private final String qdrantBaseUrl;
     private final String qdrantCollection;
+    private final MarketPulseAuthTokenService authTokenService;
 
     public QdrantEmbeddingService(
             RestTemplate restTemplate,
             @Value("${market.pulse.url}") String marketPulseUrl,
-            @Value("${qdrant.collection:records_chunks}") String qdrantCollection) {
+            @Value("${qdrant.collection:records_chunks}") String qdrantCollection,
+            MarketPulseAuthTokenService authTokenService) {
         this.restTemplate = restTemplate;
         String base = marketPulseUrl.endsWith("/") ? marketPulseUrl.substring(0, marketPulseUrl.length() - 1) : marketPulseUrl;
         this.qdrantBaseUrl = base + "/qdrant";
         this.qdrantCollection = qdrantCollection;
+        this.authTokenService = authTokenService;
     }
 
     @Async
@@ -61,10 +64,14 @@ public class QdrantEmbeddingService {
                 record.isPublic(),
                 record.getEmbeddingString(),
                 extractLabelNames(record),
+                record.getTitle(),
+                record.getCreationTime() == null ? null : record.getCreationTime().toString(),
+                record.getLastModifiedTime() == null ? null : record.getLastModifiedTime().toString(),
                 qdrantCollection
         );
         try {
-            QdrantUpsertResponse resp = post("/upsert", body, QdrantUpsertResponse.class);
+            QdrantUpsertResponse resp = post("/upsert", body, QdrantUpsertResponse.class,
+                    authTokenService.issueForUser(user, "qdrant"));
             List<String> ids = resp != null && resp.getPointIds() != null ? resp.getPointIds() : List.of();
             logger.info("Upserting record with id {} to qdrant.", record.getId());
             return CompletableFuture.completedFuture(ids);
@@ -84,9 +91,13 @@ public class QdrantEmbeddingService {
                 record.isPublic(),
                 record.getEmbeddingString(),
                 extractLabelNames(record),
+                record.getTitle(),
+                record.getCreationTime() == null ? null : record.getCreationTime().toString(),
+                record.getLastModifiedTime() == null ? null : record.getLastModifiedTime().toString(),
                 qdrantCollection
         );
-        QdrantUpsertResponse resp = post("/upsert", body, QdrantUpsertResponse.class);
+        QdrantUpsertResponse resp = post("/upsert", body, QdrantUpsertResponse.class,
+                authTokenService.issueForUser(user, "qdrant"));
         logger.info("Upserted record synchronously with id {} to qdrant.", record.getId());
         return resp != null && resp.getPointIds() != null ? resp.getPointIds() : List.of();
     }
@@ -101,7 +112,7 @@ public class QdrantEmbeddingService {
             boolean exists = recordExists(recordId);
             if (exists) {
                 QdrantDeleteRequest body = new QdrantDeleteRequest(recordId, qdrantCollection);
-                post("/delete", body, Void.class);
+                post("/delete", body, Void.class, authTokenService.issueSystemToken("qdrant"));
             }
             logger.info("Deleting record with id {} from qdrant.", record.getId());
             return CompletableFuture.completedFuture(exists);
@@ -127,14 +138,14 @@ public class QdrantEmbeddingService {
             String sourceRecordId) {
         try {
             QdrantQueryRequest body = new QdrantQueryRequest(
-                    user.getId() != null ? user.getId().toString() : user.getUsername(),
                     queryText,
                     similarityThreshold,
                     limit != null ? limit : 20,
                     qdrantCollection,
                     sourceRecordId
             );
-            QdrantQueryResponse resp = post("/query", body, QdrantQueryResponse.class);
+            QdrantQueryResponse resp = post("/query", body, QdrantQueryResponse.class,
+                    authTokenService.issueForUser(user, "qdrant"));
             return resp != null && resp.getResults() != null ? resp.getResults() : List.of();
         } catch (Exception ex) {
             logger.error("Failed to query similar records", ex);
@@ -144,14 +155,16 @@ public class QdrantEmbeddingService {
 
     public boolean recordExists(String recordId) {
         QdrantExistsRequest body = new QdrantExistsRequest(recordId, qdrantCollection);
-        Map<String, Object> resp = post("/exists", body, Map.class);
+        Map<String, Object> resp = post("/exists", body, Map.class,
+                authTokenService.issueSystemToken("qdrant"));
         Object exists = resp != null ? resp.get("exists") : null;
         return exists instanceof Boolean && (Boolean) exists;
     }
 
     public Set<String> listRecordIds() {
         QdrantRecordIdsRequest body = new QdrantRecordIdsRequest(qdrantCollection, 500);
-        QdrantRecordIdsResponse resp = post("/record-ids", body, QdrantRecordIdsResponse.class);
+        QdrantRecordIdsResponse resp = post("/record-ids", body, QdrantRecordIdsResponse.class,
+                authTokenService.issueSystemToken("qdrant"));
         return resp != null && resp.getRecordIds() != null
                 ? Set.copyOf(resp.getRecordIds())
                 : Set.of();
@@ -161,7 +174,7 @@ public class QdrantEmbeddingService {
         boolean exists = recordExists(recordId);
         if (exists) {
             QdrantDeleteRequest body = new QdrantDeleteRequest(recordId, qdrantCollection);
-            post("/delete", body, Void.class);
+            post("/delete", body, Void.class, authTokenService.issueSystemToken("qdrant"));
         }
         logger.info("Deleted record with id {} from qdrant if it existed.", recordId);
         return exists;
@@ -177,9 +190,10 @@ public class QdrantEmbeddingService {
                 .collect(Collectors.toList());
     }
 
-    private <T> T post(String path, Object body, Class<T> responseType) {
+    private <T> T post(String path, Object body, Class<T> responseType, String token) {
         HttpHeaders headers = new HttpHeaders();
         headers.setContentType(MediaType.APPLICATION_JSON);
+        headers.setBearerAuth(token);
         HttpEntity<Object> entity = new HttpEntity<>(body, headers);
         ResponseEntity<T> response = restTemplate.exchange(
                 qdrantBaseUrl + path,

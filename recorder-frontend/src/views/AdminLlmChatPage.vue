@@ -3,15 +3,6 @@
     <header class="page-header workspace-header">
       <h1>LLM Chat</h1>
       <div class="header-actions">
-        <label class="mode-toggle" title="Unchecked uses the current eager related-record context mode. Checked uses the new records-agent mode.">
-          <input
-            v-model="useRecordAgent"
-            type="checkbox"
-            :disabled="isSending"
-            @change="saveAgentModePreference"
-          >
-          <span>Use record agent</span>
-        </label>
         <label class="mode-toggle" title="Show record-agent tool usage details above LLM answers.">
           <input
             v-model="showToolUsageInfo"
@@ -74,7 +65,16 @@
           :class="message.role"
         >
           <div class="message-meta">
-            <span class="role">{{ message.role === 'user' ? 'You' : 'LLM' }}</span>
+            <div class="message-author">
+              <span class="role">{{ message.role === 'user' ? 'You' : 'LLM' }}</span>
+              <span
+                v-if="message.role === 'assistant' && message.model"
+                class="model-name"
+                :title="message.provider ? `Provider: ${message.provider}` : 'Model used for this reply'"
+              >
+                {{ message.model }}
+              </span>
+            </div>
             <time v-if="message.createdAt" :datetime="message.createdAt">
               {{ formatMessageTime(message.createdAt) }}
             </time>
@@ -92,6 +92,23 @@
           </div>
           <formatted-text class="content" :text="message.content" />
         </div>
+        <div
+          v-if="isSending"
+          class="message assistant waiting-message"
+          role="status"
+          aria-live="polite"
+          aria-label="Waiting for the model to reply"
+        >
+          <div class="message-meta">
+            <span class="role">LLM</span>
+          </div>
+          <div class="reply-waiting">
+            <span>Thinking</span>
+            <span class="typing-dots" aria-hidden="true">
+              <i></i><i></i><i></i>
+            </span>
+          </div>
+        </div>
       </div>
 
       <form class="composer" @submit.prevent="sendMessage">
@@ -102,8 +119,12 @@
           placeholder="Ask the local LLM..."
           @keydown.enter.exact.prevent="sendMessage"
         ></textarea>
-        <base-button mode="primary" :disabled="isSending || !draft">
-          {{ isSending ? 'Sending...' : 'Send' }}
+        <base-button class="send-button" mode="primary" :disabled="isSending || !draft">
+          <span>Send</span>
+          <svg viewBox="0 0 24 24" aria-hidden="true">
+            <path d="m4 4 17 8-17 8 4-8-4-8Z" />
+            <path d="M8 12h13" />
+          </svg>
         </base-button>
       </form>
     </template>
@@ -120,7 +141,6 @@ const SYSTEM_MESSAGE = {
   content: 'You are a concise assistant for the Recorder admin user.'
 }
 const CHAT_HISTORY_STORAGE_KEY = 'recorder.llmChat.messages'
-const CHAT_AGENT_MODE_STORAGE_KEY = 'recorder.llmChat.recordAgentMode'
 const CHAT_TOOL_USAGE_STORAGE_KEY = 'recorder.llmChat.showToolUsageInfo'
 
 export default {
@@ -136,7 +156,6 @@ export default {
       recordMessage: '',
       recordMessageIsError: false,
       noConnection: false,
-      useRecordAgent: false,
       showToolUsageInfo: false
     }
   },
@@ -149,21 +168,11 @@ export default {
     }
   },
   mounted() {
-    this.loadAgentModePreference();
     this.loadToolUsagePreference();
     this.loadChatHistory();
     this.checkConnection();
   },
   methods: {
-    getChatMode() {
-      return this.useRecordAgent ? 'RECORD_AGENT' : 'RELATED_CONTEXT';
-    },
-    loadAgentModePreference() {
-      this.useRecordAgent = localStorage.getItem(CHAT_AGENT_MODE_STORAGE_KEY) === 'true';
-    },
-    saveAgentModePreference() {
-      localStorage.setItem(CHAT_AGENT_MODE_STORAGE_KEY, this.useRecordAgent ? 'true' : 'false');
-    },
     loadToolUsagePreference() {
       this.showToolUsageInfo = localStorage.getItem(CHAT_TOOL_USAGE_STORAGE_KEY) === 'true';
     },
@@ -254,15 +263,19 @@ export default {
         createdAt: this.isValidDateString(message.createdAt) ? message.createdAt : null,
         toolUsages: Array.isArray(message.toolUsages)
           ? message.toolUsages.filter((usage) => typeof usage === 'string' && usage.trim())
-          : []
+          : [],
+        provider: typeof message.provider === 'string' ? message.provider : null,
+        model: typeof message.model === 'string' ? message.model : null
       };
     },
-    createChatMessage(role, content, toolUsages = []) {
+    createChatMessage(role, content, toolUsages = [], provider = null, model = null) {
       return {
         role,
         content,
         createdAt: new Date().toISOString(),
-        toolUsages: Array.isArray(toolUsages) ? toolUsages : []
+        toolUsages: Array.isArray(toolUsages) ? toolUsages : [],
+        provider: typeof provider === 'string' ? provider : null,
+        model: typeof model === 'string' ? model : null
       };
     },
     shouldShowToolUsages(message) {
@@ -290,15 +303,19 @@ export default {
       this.saveChatHistory();
       this.draft = '';
       this.isSending = true;
+      this.$nextTick(this.scrollToBottom);
       try {
-        const response = await sendLlmChat(this.messages, {
-          includeRelatedRecords: !this.useRecordAgent,
-          chatMode: this.getChatMode()
-        });
+        const response = await sendLlmChat(this.messages);
         if (!response?.reply) {
           throw new Error('No LLM reply');
         }
-        this.messages.push(this.createChatMessage('assistant', response.reply, response.toolUsages));
+        this.messages.push(this.createChatMessage(
+          'assistant',
+          response.reply,
+          response.toolUsages,
+          response.provider,
+          response.model
+        ));
         this.noConnection = false;
         this.recordMessage = '';
         this.recordMessageIsError = false;
@@ -317,6 +334,7 @@ export default {
         this.recordMessageIsError = true;
       } finally {
         this.isSending = false;
+        this.$nextTick(this.scrollToBottom);
       }
     },
     async saveChatRecord() {
@@ -522,6 +540,13 @@ export default {
   margin-bottom: 0.22rem;
 }
 
+.message-author {
+  display: flex;
+  align-items: baseline;
+  gap: 0.45rem;
+  min-width: 0;
+}
+
 .role,
 .message-meta time {
   font-size: 0.72rem;
@@ -531,6 +556,16 @@ export default {
 .role {
   font-weight: 700;
   color: #52606d;
+}
+
+.model-name {
+  max-width: 24rem;
+  overflow: hidden;
+  color: #627d98;
+  font-size: 0.68rem;
+  line-height: 1.15;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .message-meta time {
@@ -556,11 +591,74 @@ export default {
   overflow-wrap: anywhere;
 }
 
+.waiting-message {
+  min-width: 7.5rem;
+  color: #52606d;
+}
+
+.reply-waiting {
+  display: flex;
+  align-items: center;
+  gap: 0.45rem;
+  font-size: 0.8rem;
+}
+
+.typing-dots {
+  display: inline-flex;
+  gap: 0.2rem;
+}
+
+.typing-dots i {
+  width: 0.35rem;
+  height: 0.35rem;
+  border-radius: 50%;
+  background: #2f80ed;
+  animation: typing-dot 1.2s ease-in-out infinite;
+}
+
+.typing-dots i:nth-child(2) {
+  animation-delay: 0.15s;
+}
+
+.typing-dots i:nth-child(3) {
+  animation-delay: 0.3s;
+}
+
+@keyframes typing-dot {
+  0%, 60%, 100% { opacity: 0.3; transform: translateY(0); }
+  30% { opacity: 1; transform: translateY(-0.2rem); }
+}
+
 .composer {
   display: grid;
   grid-template-columns: 1fr auto;
   gap: 0.75rem;
   align-items: end;
+}
+
+.send-button {
+  min-width: 5.5rem;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.4rem;
+}
+
+.send-button svg {
+  width: 1rem;
+  height: 1rem;
+  fill: none;
+  stroke: currentColor;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  stroke-width: 1.8;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .typing-dots i {
+    animation: none;
+    opacity: 0.7;
+  }
 }
 
 textarea {

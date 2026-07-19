@@ -1,17 +1,12 @@
 package com.yipeng.recorder.request;
 
-import com.fasterxml.jackson.annotation.JsonProperty;
-
 import java.util.ArrayList;
 import java.util.List;
 
 public class LlmChatRequest {
 
     private List<LlmChatMessage> messages = new ArrayList<>();
-    private Double temperature;
-    @JsonProperty("max_tokens")
-    private Integer maxTokens;
-    private Boolean includeRelatedRecords;
+    private boolean includeRelatedRecords;
     private String chatMode;
 
     public List<LlmChatMessage> getMessages() {
@@ -22,27 +17,11 @@ public class LlmChatRequest {
         this.messages = messages;
     }
 
-    public Double getTemperature() {
-        return temperature;
-    }
-
-    public void setTemperature(Double temperature) {
-        this.temperature = temperature;
-    }
-
-    public Integer getMaxTokens() {
-        return maxTokens;
-    }
-
-    public void setMaxTokens(Integer maxTokens) {
-        this.maxTokens = maxTokens;
-    }
-
-    public Boolean getIncludeRelatedRecords() {
+    public boolean getIncludeRelatedRecords() {
         return includeRelatedRecords;
     }
 
-    public void setIncludeRelatedRecords(Boolean includeRelatedRecords) {
+    public void setIncludeRelatedRecords(boolean includeRelatedRecords) {
         this.includeRelatedRecords = includeRelatedRecords;
     }
 

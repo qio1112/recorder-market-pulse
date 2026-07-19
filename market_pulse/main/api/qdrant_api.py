@@ -4,9 +4,10 @@ from typing import List, Optional
 import logging
 
 from fastapi import APIRouter, Depends, HTTPException
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
-from main.ml import qdrant_embeddings as qe
+from main.llm import qdrant_embeddings as qe
+from main.llm.security import AuthContext, require_qdrant_auth
 from main.utils.logger_utils import setup_logging
 
 router = APIRouter(prefix="/qdrant", tags=["qdrant"])
@@ -33,12 +34,19 @@ def _get_clients():
     return _QDRANT, _EMBED_MODEL
 
 
-class UpsertRequest(BaseModel):
+class QdrantApiModel(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+
+class UpsertRequest(QdrantApiModel):
     record_id: str
     owner_user_id: str
     is_public: bool
     text: str
     labels: Optional[List[str]] = None
+    title: Optional[str] = None
+    created_at: Optional[str] = None
+    modified_at: Optional[str] = None
     chunk_words: Optional[int] = Field(
         default=None, gt=0, description="Override default chunk size."
     )
@@ -48,8 +56,7 @@ class UpsertRequest(BaseModel):
     collection: str = Field(default=qe.COLLECTION)
 
 
-class QueryRequest(BaseModel):
-    user_id: str
+class QueryRequest(QdrantApiModel):
     query_text: str
     similarity_threshold: Optional[float] = Field(
         default=None, description="Minimum similarity score to include a chunk."
@@ -62,23 +69,27 @@ class QueryRequest(BaseModel):
     )
 
 
-class DeleteRequest(BaseModel):
+class DeleteRequest(QdrantApiModel):
     record_id: str
     collection: str = Field(default=qe.COLLECTION)
 
 
-class ExistsRequest(BaseModel):
+class ExistsRequest(QdrantApiModel):
     record_id: str
     collection: str = Field(default=qe.COLLECTION)
 
 
-class RecordIdsRequest(BaseModel):
+class RecordIdsRequest(QdrantApiModel):
     collection: str = Field(default=qe.COLLECTION)
     page_size: int = Field(default=256, gt=0, le=2000)
 
 
 @router.post("/upsert")
-def upsert_record(payload: UpsertRequest, deps=Depends(_get_clients)):
+def upsert_record(
+    payload: UpsertRequest,
+    _auth: AuthContext = Depends(require_qdrant_auth),
+    deps=Depends(_get_clients),
+):
     qdrant, embed_model = deps
     try:
         point_ids = qe.upsert_vectors_by_record_id(
@@ -89,6 +100,9 @@ def upsert_record(payload: UpsertRequest, deps=Depends(_get_clients)):
             is_public=payload.is_public,
             text=payload.text,
             labels=payload.labels,
+            title=payload.title,
+            created_at=payload.created_at,
+            modified_at=payload.modified_at,
             chunk_words=payload.chunk_words if payload.chunk_words is not None else qe.CHUNK_WORDS,
             chunk_overlap=payload.chunk_overlap if payload.chunk_overlap is not None else qe.CHUNK_OVERLAP,
             collection=payload.collection,
@@ -101,13 +115,17 @@ def upsert_record(payload: UpsertRequest, deps=Depends(_get_clients)):
 
 
 @router.post("/query")
-def query_records(payload: QueryRequest, deps=Depends(_get_clients)):
+def query_records(
+    payload: QueryRequest,
+    auth: AuthContext = Depends(require_qdrant_auth),
+    deps=Depends(_get_clients),
+):
     qdrant, embed_model = deps
     try:
         hits = qe.search_record_ids_by_similarity(
             qdrant=qdrant,
             embed_model=embed_model,
-            user_id=payload.user_id,
+            user_id=auth.user_id,
             query_text=payload.query_text,
             limit=payload.limit,
             collection=payload.collection,
@@ -154,7 +172,11 @@ def query_records(payload: QueryRequest, deps=Depends(_get_clients)):
 
 
 @router.post("/delete")
-def delete_record(payload: DeleteRequest, deps=Depends(_get_clients)):
+def delete_record(
+    payload: DeleteRequest,
+    _auth: AuthContext = Depends(require_qdrant_auth),
+    deps=Depends(_get_clients),
+):
     qdrant, _ = deps
     try:
         qe.delete_vectors_by_record_id(
@@ -168,7 +190,11 @@ def delete_record(payload: DeleteRequest, deps=Depends(_get_clients)):
 
 
 @router.post("/exists")
-def record_exists(payload: ExistsRequest, deps=Depends(_get_clients)):
+def record_exists(
+    payload: ExistsRequest,
+    _auth: AuthContext = Depends(require_qdrant_auth),
+    deps=Depends(_get_clients),
+):
     qdrant, _ = deps
     try:
         exists = qe.record_exists(
@@ -180,7 +206,11 @@ def record_exists(payload: ExistsRequest, deps=Depends(_get_clients)):
 
 
 @router.post("/record-ids")
-def list_record_ids(payload: RecordIdsRequest, deps=Depends(_get_clients)):
+def list_record_ids(
+    payload: RecordIdsRequest,
+    _auth: AuthContext = Depends(require_qdrant_auth),
+    deps=Depends(_get_clients),
+):
     qdrant, _ = deps
     try:
         record_ids = qe.list_record_ids(

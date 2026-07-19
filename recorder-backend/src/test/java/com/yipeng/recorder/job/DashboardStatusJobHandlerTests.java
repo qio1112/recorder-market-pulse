@@ -3,7 +3,6 @@ package com.yipeng.recorder.job;
 import com.yipeng.recorder.model.JobExecution;
 import com.yipeng.recorder.repository.JobExecutionRepository;
 import com.yipeng.recorder.repository.RecordRepository;
-import com.yipeng.recorder.response.LlmChatResponse;
 import com.yipeng.recorder.response.OptionExpiryDatesResponse;
 import com.yipeng.recorder.response.OptionExpiryResponse;
 import com.yipeng.recorder.response.OptionSymbolsResponse;
@@ -48,32 +47,82 @@ class DashboardStatusJobHandlerTests {
     }
 
     @Test
-    void llmHealthCheckReturnsReplyDetails() {
+    void llmHealthCheckReturnsProviderDetails() {
         MarketPulseApiService marketPulseApiService = mock(MarketPulseApiService.class);
-        when(marketPulseApiService.chatWithLlm(any())).thenReturn(new LlmChatResponse("OK"));
+        when(marketPulseApiService.getLlmHealth()).thenReturn(Map.of(
+                "available", true,
+                "selected_provider", "lmstudio",
+                "selected_model", "local-model"
+        ));
 
         JobResult result = new LlmHealthCheckJobHandler(marketPulseApiService).run(CONTEXT);
 
-        assertEquals("OK", result.details().get("reply"));
+        assertEquals(true, result.details().get("available"));
+        assertEquals("lmstudio", result.details().get("selectedProvider"));
         assertEquals("LLM health check completed.", result.summary());
     }
 
     @Test
-    void stockFreshnessCheckUsesTradeDayAndCountsStaleSymbols() {
+    void llmHealthCheckFailsWhenNoProviderIsAvailable() {
+        MarketPulseApiService marketPulseApiService = mock(MarketPulseApiService.class);
+        when(marketPulseApiService.getLlmHealth()).thenReturn(Map.of(
+                "available", false,
+                "selected_provider", "",
+                "selected_model", ""
+        ));
+
+        JobCheckException exception = assertThrows(
+                JobCheckException.class,
+                () -> new LlmHealthCheckJobHandler(marketPulseApiService).run(CONTEXT)
+        );
+
+        assertEquals(false, exception.getDetails().get("available"));
+        assertTrue(exception.getMessage().contains("no provider"));
+    }
+
+    @Test
+    void stockFreshnessCheckUsesMostRecentTradeDateAndCountsStaleSymbols() {
         MarketPulseApiService marketPulseApiService = mock(MarketPulseApiService.class);
         StockDailyHistoryService stockDailyHistoryService = mock(StockDailyHistoryService.class);
-        when(marketPulseApiService.isTodayTradeDay()).thenReturn(true);
+        LocalDate mostRecentTradeDate = LocalDate.of(2026, 7, 17);
+        when(marketPulseApiService.getMostRecentTradeDate()).thenReturn(mostRecentTradeDate);
         when(marketPulseApiService.getTrackedSymbols(false)).thenReturn(List.of("AAPL", "MSFT", "NVDA"));
-        when(stockDailyHistoryService.getLatestDateBySymbol("AAPL")).thenReturn(LocalDate.now());
-        when(stockDailyHistoryService.getLatestDateBySymbol("MSFT")).thenReturn(LocalDate.now().minusDays(1));
+        when(stockDailyHistoryService.getLatestDateBySymbol("AAPL")).thenReturn(mostRecentTradeDate);
+        when(stockDailyHistoryService.getLatestDateBySymbol("MSFT")).thenReturn(mostRecentTradeDate.minusDays(1));
         when(stockDailyHistoryService.getLatestDateBySymbol("NVDA")).thenReturn(null);
 
-        JobResult result = new StockDataFreshnessCheckJobHandler(marketPulseApiService, stockDailyHistoryService).run(CONTEXT);
+        JobCheckException exception = assertThrows(
+                JobCheckException.class,
+                () -> new StockDataFreshnessCheckJobHandler(
+                        marketPulseApiService,
+                        stockDailyHistoryService
+                ).run(CONTEXT)
+        );
 
-        assertEquals(true, result.details().get("todayTradeDay"));
-        assertEquals(3, result.details().get("trackedSymbolCount"));
-        assertEquals(1, result.details().get("missingCount"));
-        assertEquals(1, result.details().get("staleCount"));
+        assertEquals("2026-07-17", exception.getDetails().get("mostRecentTradeDate"));
+        assertEquals(3, exception.getDetails().get("trackedSymbolCount"));
+        assertEquals(1, exception.getDetails().get("missingCount"));
+        assertEquals(1, exception.getDetails().get("staleCount"));
+        assertTrue(exception.getMessage().contains("1 missing, 1 stale"));
+    }
+
+    @Test
+    void stockFreshnessCheckSucceedsWhenAllSymbolsAreCurrent() {
+        MarketPulseApiService marketPulseApiService = mock(MarketPulseApiService.class);
+        StockDailyHistoryService stockDailyHistoryService = mock(StockDailyHistoryService.class);
+        LocalDate mostRecentTradeDate = LocalDate.of(2026, 7, 17);
+        when(marketPulseApiService.getMostRecentTradeDate()).thenReturn(mostRecentTradeDate);
+        when(marketPulseApiService.getTrackedSymbols(false)).thenReturn(List.of("AAPL", "MSFT"));
+        when(stockDailyHistoryService.getLatestDateBySymbol("AAPL")).thenReturn(mostRecentTradeDate);
+        when(stockDailyHistoryService.getLatestDateBySymbol("MSFT")).thenReturn(mostRecentTradeDate);
+
+        JobResult result = new StockDataFreshnessCheckJobHandler(
+                marketPulseApiService,
+                stockDailyHistoryService
+        ).run(CONTEXT);
+
+        assertEquals(0, result.details().get("missingCount"));
+        assertEquals(0, result.details().get("staleCount"));
     }
 
     @Test
@@ -137,6 +186,34 @@ class DashboardStatusJobHandlerTests {
     }
 
     @Test
+    void optionFreshnessCheckFailsWhenSymbolHasNoExpiryData() {
+        MarketPulseApiService marketPulseApiService = mock(MarketPulseApiService.class);
+        JobExecutionRepository jobExecutionRepository = mock(JobExecutionRepository.class);
+        JobExecution execution = new JobExecution();
+        execution.setId(44L);
+        execution.setFinishedAt(ZonedDateTime.now());
+        when(marketPulseApiService.isTodayTradeDay()).thenReturn(true);
+        when(jobExecutionRepository.findFirstByJobTypeAndStatusOrderByFinishedAtDesc(
+                JobType.STOCK_AFTER_CLOSE_REFRESH,
+                JobStatus.SUCCESS
+        )).thenReturn(Optional.of(execution));
+        when(marketPulseApiService.getOptionSymbols()).thenReturn(new OptionSymbolsResponse(List.of("AAPL")));
+        when(marketPulseApiService.getOptionExpiryDates("AAPL"))
+                .thenReturn(new OptionExpiryDatesResponse("AAPL", List.of()));
+
+        JobCheckException exception = assertThrows(
+                JobCheckException.class,
+                () -> new OptionDataFreshnessCheckJobHandler(
+                        marketPulseApiService,
+                        jobExecutionRepository
+                ).run(CONTEXT)
+        );
+
+        assertEquals(List.of("AAPL"), exception.getDetails().get("symbolsWithoutExpiries"));
+        assertTrue(exception.getMessage().contains("1 without expiry data"));
+    }
+
+    @Test
     void qdrantConsistencyCheckStoresCountLevelStatus() {
         RecordRepository recordRepository = mock(RecordRepository.class);
         JobExecutionRepository jobExecutionRepository = mock(JobExecutionRepository.class);
@@ -148,17 +225,21 @@ class DashboardStatusJobHandlerTests {
         when(qdrantEmbeddingService.listRecordIds()).thenReturn(Set.of("1", "3", "99"));
         when(jobExecutionRepository.findTop50ByOrderByCreatedAtDesc()).thenReturn(List.of(failedUpsert));
 
-        JobResult result = new QdrantConsistencyCheckJobHandler(
-                recordRepository,
-                jobExecutionRepository,
-                qdrantEmbeddingService
-        ).run(CONTEXT);
+        JobCheckException exception = assertThrows(
+                JobCheckException.class,
+                () -> new QdrantConsistencyCheckJobHandler(
+                        recordRepository,
+                        jobExecutionRepository,
+                        qdrantEmbeddingService
+                ).run(CONTEXT)
+        );
 
-        assertEquals(3, result.details().get("recordCount"));
-        assertEquals(3, result.details().get("checkedCount"));
-        assertEquals(1, result.details().get("missingCount"));
-        assertEquals(1, result.details().get("staleCount"));
-        assertEquals(0, result.details().get("failedCheckCount"));
-        assertEquals(1L, result.details().get("failedUpsertDeleteCount"));
+        assertEquals(3, exception.getDetails().get("recordCount"));
+        assertEquals(3, exception.getDetails().get("checkedCount"));
+        assertEquals(1, exception.getDetails().get("missingCount"));
+        assertEquals(1, exception.getDetails().get("staleCount"));
+        assertEquals(0, exception.getDetails().get("failedCheckCount"));
+        assertEquals(1L, exception.getDetails().get("failedUpsertDeleteCount"));
+        assertEquals(true, exception.getDetails().get("qdrantReachable"));
     }
 }

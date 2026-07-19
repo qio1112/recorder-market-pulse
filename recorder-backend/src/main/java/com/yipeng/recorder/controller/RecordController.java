@@ -363,8 +363,6 @@ public class RecordController {
         double threshold = queryRequest.getSimilarityThreshold() != null ? queryRequest.getSimilarityThreshold() : 0.45d;
         int limit = queryRequest.getLimit() != null ? queryRequest.getLimit() : 20;
         limit = Math.min(limit, 30);
-        // userID from the frontend request will be empty
-        queryRequest.setUserId(String.valueOf(user.getId()));
         var results = qdrantEmbeddingService.querySimilarRecords(
                 queryRequest.getQueryText(),
                 user,

@@ -11,6 +11,7 @@ import org.springframework.stereotype.Component;
 import java.time.LocalDate;
 import java.time.ZoneId;
 import java.time.ZonedDateTime;
+import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -58,7 +59,11 @@ public class OptionDataFreshnessCheckJobHandler implements JobHandler {
                 .map(ZonedDateTime::toString)
                 .orElse(null));
         details.put("latestSuccessfulAfterCloseRefreshDate", latestRefreshDate == null ? null : latestRefreshDate.toString());
-        details.putAll(buildOptionExpirySummary());
+        OptionExpirySummary optionSummary = buildOptionExpirySummary();
+        details.put("optionSymbolCount", optionSummary.symbolCount());
+        details.put("optionTotalExpiryCount", optionSummary.totalExpiryCount());
+        details.put("optionExpiryCountBySymbol", optionSummary.expiryCountBySymbol());
+        details.put("symbolsWithoutExpiries", optionSummary.symbolsWithoutExpiries());
 
         if (todayTradeDay && (latestRefreshDate == null || latestRefreshDate.isBefore(today))) {
             throw new JobCheckException(
@@ -67,30 +72,55 @@ public class OptionDataFreshnessCheckJobHandler implements JobHandler {
             );
         }
 
+        if (optionSummary.symbolCount() == 0 || !optionSummary.symbolsWithoutExpiries().isEmpty()) {
+            throw new JobCheckException(
+                    "Option data freshness check failed: %d symbols checked, %d without expiry data.".formatted(
+                            optionSummary.symbolCount(),
+                            optionSummary.symbolsWithoutExpiries().size()
+                    ),
+                    details
+            );
+        }
+
         return JobResult.of("Checked option freshness against latest successful after-close refresh.", details);
     }
 
-    private Map<String, Object> buildOptionExpirySummary() {
+    private OptionExpirySummary buildOptionExpirySummary() {
         OptionSymbolsResponse symbolsResponse = marketPulseApiService.getOptionSymbols();
-        List<String> rawSymbols = symbolsResponse.getSymbols() == null ? List.of() : symbolsResponse.getSymbols();
+        List<String> rawSymbols = symbolsResponse == null || symbolsResponse.getSymbols() == null
+                ? List.of()
+                : symbolsResponse.getSymbols();
         List<String> symbols = rawSymbols.stream()
                 .filter(symbol -> symbol != null && !symbol.isBlank())
                 .sorted(Comparator.naturalOrder())
                 .toList();
 
         Map<String, Integer> expiryCountBySymbol = new LinkedHashMap<>();
+        List<String> symbolsWithoutExpiries = new ArrayList<>();
         int totalExpiryCount = 0;
         for (String symbol : symbols) {
             OptionExpiryDatesResponse expiryDatesResponse = marketPulseApiService.getOptionExpiryDates(symbol);
-            int expiryCount = expiryDatesResponse.getExpiryDates().size();
+            int expiryCount = expiryDatesResponse == null || expiryDatesResponse.getExpiryDates() == null
+                    ? 0
+                    : expiryDatesResponse.getExpiryDates().size();
             expiryCountBySymbol.put(symbol, expiryCount);
             totalExpiryCount += expiryCount;
+            if (expiryCount == 0) {
+                symbolsWithoutExpiries.add(symbol);
+            }
         }
 
-        Map<String, Object> summary = new LinkedHashMap<>();
-        summary.put("optionSymbolCount", symbols.size());
-        summary.put("optionTotalExpiryCount", totalExpiryCount);
-        summary.put("optionExpiryCountBySymbol", expiryCountBySymbol);
-        return summary;
+        return new OptionExpirySummary(
+                symbols.size(),
+                totalExpiryCount,
+                expiryCountBySymbol,
+                symbolsWithoutExpiries
+        );
+    }
+
+    private record OptionExpirySummary(int symbolCount,
+                                       int totalExpiryCount,
+                                       Map<String, Integer> expiryCountBySymbol,
+                                       List<String> symbolsWithoutExpiries) {
     }
 }

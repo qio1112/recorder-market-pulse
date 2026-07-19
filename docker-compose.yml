@@ -1,4 +1,37 @@
 services:
+  searxng:
+    image: searxng/searxng:latest
+    container_name: searxng
+    restart: unless-stopped
+    expose:
+      - "8080"
+    environment:
+      SEARXNG_SECRET: ${SEARXNG_SECRET}
+    volumes:
+      - ${MARKET_PULSE_RESOURCE_PATH_SERVER}/searxng:/etc/searxng
+
+  searxng-mcp:
+    image: isokoliuk/mcp-searxng:latest
+    container_name: searxng-mcp
+    restart: unless-stopped
+    expose:
+      - "3000"
+    environment:
+      SEARXNG_URL: http://searxng:8080
+      SEARXNG_DEFAULT_LANGUAGE: en
+      SEARXNG_MAX_RESULTS: 10
+      SEARXNG_MAX_RESULT_CHARS: 800
+      MCP_HTTP_PORT: 3000
+      MCP_HTTP_HOST: 0.0.0.0
+      MCP_HTTP_HARDEN: "true"
+      MCP_HTTP_AUTH_TOKEN: ${SEARXNG_MCP_AUTH_TOKEN}
+      MCP_HTTP_ALLOWED_ORIGINS: http://market-pulse:8000
+      MCP_HTTP_ALLOWED_HOSTS: searxng-mcp:3000
+      MCP_RATE_INIT_MAX: ${SEARXNG_MCP_RATE_INIT_MAX:-300}
+    depends_on:
+      searxng:
+        condition: service_started
+
   qdrant:
     image: qdrant/qdrant:latest
     restart: unless-stopped
@@ -25,6 +58,8 @@ services:
       - ${MARKET_PULSE_VENV_PATH_SERVER:-./market_pulse/.venv_docker}:/app/market_pulse/.venv_docker
     depends_on:
       qdrant:
+        condition: service_started
+      searxng-mcp:
         condition: service_started
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request,sys; urllib.request.urlopen('http://localhost:8000/health', timeout=3).read(); sys.exit(0)"]

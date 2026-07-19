@@ -2,108 +2,102 @@ package com.yipeng.recorder.controller;
 
 import com.yipeng.recorder.exception.ForbiddenException;
 import com.yipeng.recorder.model.User;
-import com.yipeng.recorder.prompt.BuiltInLlmTokenLimits;
+import com.yipeng.recorder.request.GenerateRecordLabelsRequest;
 import com.yipeng.recorder.request.LlmChatMessage;
 import com.yipeng.recorder.request.LlmChatRequest;
+import com.yipeng.recorder.request.SaveLlmChatRecordRequest;
+import com.yipeng.recorder.response.GenerateRecordLabelsResponse;
 import com.yipeng.recorder.response.LlmChatResponse;
-import com.yipeng.recorder.service.LlmRecordService;
+import com.yipeng.recorder.service.LlmRecordPersistenceService;
 import com.yipeng.recorder.service.MarketPulseApiService;
 import com.yipeng.recorder.service.UserService;
-import com.yipeng.recorder.service.agent.LlmAgentService;
 import org.junit.jupiter.api.Test;
-import org.springframework.http.ResponseEntity;
 
 import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
-import static org.mockito.ArgumentMatchers.any;
-import static org.mockito.ArgumentMatchers.eq;
-import static org.mockito.ArgumentCaptor.forClass;
 import static org.mockito.Mockito.mock;
-import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
-import org.mockito.ArgumentCaptor;
 
 class LlmControllerTests {
 
     @Test
+    void chatRequestDefaultsRelatedRecordsToFalse() {
+        assertFalse(new LlmChatRequest().getIncludeRelatedRecords());
+    }
+
+    @Test
     void nonAdminUserIsForbidden() {
-        UserService userService = mock(UserService.class);
-        LlmController controller = newController(userService, mock(MarketPulseApiService.class), mock(LlmRecordService.class), mock(LlmAgentService.class));
-        when(userService.findUserFromAuthentication()).thenReturn(new User());
+        UserService users = mock(UserService.class);
+        when(users.findUserFromAuthentication()).thenReturn(new User());
 
-        assertThrows(ForbiddenException.class, () -> controller.chat(request("RELATED_CONTEXT")));
+        assertThrows(ForbiddenException.class, () -> controller(users, mock(MarketPulseApiService.class),
+                mock(LlmRecordPersistenceService.class)).chat(chatRequest()));
     }
 
     @Test
-    void relatedContextModeUsesEagerEnrichmentPath() {
-        UserService userService = mock(UserService.class);
-        MarketPulseApiService marketPulseApiService = mock(MarketPulseApiService.class);
-        LlmRecordService llmRecordService = mock(LlmRecordService.class);
-        LlmAgentService llmAgentService = mock(LlmAgentService.class);
+    void chatDelegatesAuthenticatedRequestToMarketPulse() {
+        UserService users = mock(UserService.class);
+        MarketPulseApiService marketPulse = mock(MarketPulseApiService.class);
         User admin = adminUser();
-        LlmChatRequest request = request("RELATED_CONTEXT");
-        LlmChatRequest enriched = request("DIRECT");
-        when(userService.findUserFromAuthentication()).thenReturn(admin);
-        when(llmRecordService.enrichChatWithRelatedChunks(eq(request), eq(admin))).thenReturn(enriched);
-        when(marketPulseApiService.chatWithLlm(enriched)).thenReturn(new LlmChatResponse("old path"));
+        LlmChatRequest request = chatRequest();
+        LlmChatResponse llmResponse = new LlmChatResponse("answer");
+        llmResponse.setProvider("lmstudio");
+        llmResponse.setModel("local-model");
+        when(users.findUserFromAuthentication()).thenReturn(admin);
+        when(marketPulse.chatWithLlm(request, admin)).thenReturn(llmResponse);
 
-        ResponseEntity<LlmChatResponse> response = newController(userService, marketPulseApiService, llmRecordService, llmAgentService).chat(request);
+        var response = controller(users, marketPulse, mock(LlmRecordPersistenceService.class)).chat(request);
 
-        assertEquals("old path", response.getBody().getReply());
-        verify(llmRecordService).enrichChatWithRelatedChunks(eq(request), eq(admin));
-        verify(llmAgentService, never()).chatWithTools(any(), any());
+        assertEquals("answer", response.getBody().getReply());
+        assertEquals("lmstudio", response.getBody().getProvider());
+        assertEquals("local-model", response.getBody().getModel());
+        verify(marketPulse).chatWithLlm(request, admin);
     }
 
     @Test
-    void nonAgentChatAppliesBackendTokenDefault() {
-        UserService userService = mock(UserService.class);
-        MarketPulseApiService marketPulseApiService = mock(MarketPulseApiService.class);
-        LlmRecordService llmRecordService = mock(LlmRecordService.class);
-        LlmAgentService llmAgentService = mock(LlmAgentService.class);
+    void labelsDelegateWithoutJavaLlmProcessing() {
+        UserService users = mock(UserService.class);
+        MarketPulseApiService marketPulse = mock(MarketPulseApiService.class);
         User admin = adminUser();
-        LlmChatRequest request = request("DIRECT");
-        when(userService.findUserFromAuthentication()).thenReturn(admin);
-        when(marketPulseApiService.chatWithLlm(any())).thenReturn(new LlmChatResponse("direct path"));
+        GenerateRecordLabelsRequest request = new GenerateRecordLabelsRequest();
+        when(users.findUserFromAuthentication()).thenReturn(admin);
+        when(marketPulse.generateRecordLabels(request, admin))
+                .thenReturn(new GenerateRecordLabelsResponse(List.of("AAPL")));
 
-        newController(userService, marketPulseApiService, llmRecordService, llmAgentService).chat(request);
+        var response = controller(users, marketPulse, mock(LlmRecordPersistenceService.class))
+                .generateRecordLabels(request);
 
-        ArgumentCaptor<LlmChatRequest> captor = forClass(LlmChatRequest.class);
-        verify(marketPulseApiService).chatWithLlm(captor.capture());
-        assertEquals(BuiltInLlmTokenLimits.CHAT_MAX_TOKENS, captor.getValue().getMaxTokens());
+        assertEquals(List.of("AAPL"), response.getBody().getLabels());
     }
 
     @Test
-    void recordAgentModeUsesAgentPath() {
-        UserService userService = mock(UserService.class);
-        MarketPulseApiService marketPulseApiService = mock(MarketPulseApiService.class);
-        LlmRecordService llmRecordService = mock(LlmRecordService.class);
-        LlmAgentService llmAgentService = mock(LlmAgentService.class);
+    void chatRecordStartsThinPersistenceHandoff() {
+        UserService users = mock(UserService.class);
+        LlmRecordPersistenceService persistence = mock(LlmRecordPersistenceService.class);
         User admin = adminUser();
-        LlmChatRequest request = request("RECORD_AGENT");
-        when(userService.findUserFromAuthentication()).thenReturn(admin);
-        when(llmAgentService.chatWithTools(request, admin)).thenReturn(new LlmChatResponse("agent path"));
+        SaveLlmChatRecordRequest request = new SaveLlmChatRecordRequest();
+        request.setMessages(List.of(new LlmChatMessage("user", "hello")));
+        when(users.findUserFromAuthentication()).thenReturn(admin);
 
-        ResponseEntity<LlmChatResponse> response = newController(userService, marketPulseApiService, llmRecordService, llmAgentService).chat(request);
+        var response = controller(users, mock(MarketPulseApiService.class), persistence)
+                .saveChatAsRecord(request);
 
-        assertEquals("agent path", response.getBody().getReply());
-        verify(llmAgentService).chatWithTools(request, admin);
-        verify(llmRecordService, never()).enrichChatWithRelatedChunks(any(), any());
-        verify(marketPulseApiService, never()).chatWithLlm(any());
+        assertEquals(202, response.getStatusCode().value());
+        verify(persistence).createChatRecordAsync(request.getMessages(), false, admin);
     }
 
-    private LlmController newController(UserService userService,
-                                        MarketPulseApiService marketPulseApiService,
-                                        LlmRecordService llmRecordService,
-                                        LlmAgentService llmAgentService) {
-        return new LlmController(userService, marketPulseApiService, llmRecordService, llmAgentService);
+    private LlmController controller(UserService users, MarketPulseApiService marketPulse,
+                                     LlmRecordPersistenceService persistence) {
+        return new LlmController(users, marketPulse, persistence);
     }
 
-    private LlmChatRequest request(String chatMode) {
+    private LlmChatRequest chatRequest() {
         LlmChatRequest request = new LlmChatRequest();
-        request.setChatMode(chatMode);
+        request.setChatMode("RECORD_AGENT");
         request.setMessages(List.of(new LlmChatMessage("user", "hello")));
         return request;
     }
@@ -111,6 +105,8 @@ class LlmControllerTests {
     private User adminUser() {
         User user = mock(User.class);
         when(user.isAdmin()).thenReturn(true);
+        when(user.getId()).thenReturn(7L);
+        when(user.getUsername()).thenReturn("admin");
         return user;
     }
 }

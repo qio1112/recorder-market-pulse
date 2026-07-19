@@ -1,6 +1,7 @@
 """Stock data API routes."""
 
 import json
+from datetime import date
 from typing import List, Optional
 
 from fastapi import APIRouter, HTTPException, Query
@@ -9,6 +10,7 @@ from pydantic import BaseModel, Field
 from main.data_source.data_source import (
     get_current_minute_stock_price_json,
     get_fear_greed_index_cnn,
+    get_most_recent_trade_date_yf,
     get_stock_price_day_history_json,
     is_today_trade_day_yf,
 )
@@ -58,6 +60,10 @@ class UpdateStockDataRequest(BaseModel):
     option_symbols_path: Optional[str] = Field(
         None, description="Path to file containing option symbols (one per line)."
     )
+
+
+class MostRecentTradeDateResponse(BaseModel):
+    trade_date: date
 
 
 @router.get("/option-symbols")
@@ -140,3 +146,19 @@ def today_is_trade_day():
         ) from exc
 
     return {"is_trade_day": is_trade_day}
+
+
+@router.get(
+    "/most-recent-trade-date",
+    response_model=MostRecentTradeDateResponse,
+)
+def most_recent_trade_date():
+    try:
+        trade_date = get_most_recent_trade_date_yf()
+        return MostRecentTradeDateResponse(trade_date=trade_date)
+    except Exception as exc:  # pragma: no cover - surface runtime errors to clients
+        logger.exception("Failed to determine the most recent trade date")
+        raise HTTPException(
+            status_code=502,
+            detail=f"Failed to determine the most recent trade date: {exc}",
+        ) from exc

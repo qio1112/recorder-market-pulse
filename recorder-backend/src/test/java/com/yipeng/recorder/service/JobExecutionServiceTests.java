@@ -2,6 +2,7 @@ package com.yipeng.recorder.service;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.yipeng.recorder.job.JobDispatcher;
+import com.yipeng.recorder.job.JobCheckException;
 import com.yipeng.recorder.job.JobResult;
 import com.yipeng.recorder.job.JobType;
 import com.yipeng.recorder.model.JobExecution;
@@ -48,6 +49,28 @@ class JobExecutionServiceTests {
         service.markFailureWithRetry(100L, new RuntimeException("market pulse down"), null);
 
         verify(sendEmailService, never()).sendEmail(any(), any(), any(), any());
+    }
+
+    @Test
+    void statusCheckFailureStoresIssueSummaryAndDetails() {
+        SendEmailService sendEmailService = mock(SendEmailService.class);
+        JobExecutionRepository jobExecutionRepository = mock(JobExecutionRepository.class);
+        JobExecutionService service = createService(jobExecutionRepository, sendEmailService);
+        JobExecution execution = failedExecution(JobType.STOCK_DATA_FRESHNESS_CHECK);
+        when(jobExecutionRepository.findByIdWithJobConfig(100L)).thenReturn(Optional.of(execution));
+        when(jobExecutionRepository.save(any(JobExecution.class))).thenAnswer(invocation -> invocation.getArgument(0));
+
+        service.markFailureWithRetry(100L, new JobCheckException(
+                "Stock data freshness check: 2 tracked, 1 missing, 0 stale.",
+                Map.of("missingCount", 1)
+        ), null);
+
+        org.junit.jupiter.api.Assertions.assertEquals(JobStatus.FAILED, execution.getStatus());
+        org.junit.jupiter.api.Assertions.assertEquals(
+                "Stock data freshness check: 2 tracked, 1 missing, 0 stale.",
+                execution.getSummary()
+        );
+        org.junit.jupiter.api.Assertions.assertEquals("{\"missingCount\":1}", execution.getDetailsJson());
     }
 
     @Test

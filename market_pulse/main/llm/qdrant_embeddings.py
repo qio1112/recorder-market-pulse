@@ -1,12 +1,4 @@
-"""Helpers for embedding records into Qdrant with access control.
-
-Functions:
-- get_qdrant_client: build client
-- get_embed_model: load sentence-transformers model
-- upsert_vectors_by_record_id: chunk/embed/upsert with overwrite
-- search_record_ids_by_similarity: query by text with ACL
-- delete_vectors_by_record_id: remove vectors for a record_id
-"""
+"""Qdrant embedding and record-search helpers for LLM workflows."""
 
 from __future__ import annotations
 import os
@@ -37,7 +29,7 @@ COLLECTION = "records_chunks"
 EMBED_MODEL_NAME = "BAAI/bge-m3"
 EMBED_MODEL_CACHE_DIR = get_resources_path("models", "sentence_transformers")
 
-# Chunking settings
+# Keep chunks small enough for focused semantic matches.
 CHUNK_WORDS = 60
 CHUNK_OVERLAP = 10
 
@@ -80,6 +72,7 @@ def chunk_by_words(text: str, chunk_words: int, overlap_words: int) -> list[str]
 
 
 def _acl_filter(user_id: str) -> Filter:
+    # A record is searchable by its owner or when marked public.
     return Filter(
         should=[
             FieldCondition(key="owner_user_id", match=MatchValue(value=user_id)),
@@ -115,6 +108,7 @@ def search_distinct_record_ids(
 ) -> list[str]:
     hits = search_top_k(client, collection, query_vector, user_id=user_id, limit=limit)
 
+    # Keep the strongest matching chunk for each record.
     best_scores: dict[str, float] = {}
     for h in hits:
         payload = h.payload or {}
@@ -188,6 +182,9 @@ def search_record_ids_by_similarity(
                 "owner_user_id": payload.get("owner_user_id"),
                 "is_public": payload.get("is_public"),
                 "score": h.score,
+                "title": payload.get("title"),
+                "created_at": payload.get("created_at"),
+                "modified_at": payload.get("modified_at"),
             }
         )
     return results
@@ -218,6 +215,9 @@ def upsert_vectors_by_record_id(
     is_public: bool,
     text: str,
     labels: list[str] | None = None,
+    title: str | None = None,
+    created_at: str | None = None,
+    modified_at: str | None = None,
     chunk_words: int = CHUNK_WORDS,
     chunk_overlap: int = CHUNK_OVERLAP,
     collection: str = COLLECTION,
@@ -228,6 +228,7 @@ def upsert_vectors_by_record_id(
     vector_dim = embed_model.get_sentence_embedding_dimension()
     ensure_collection(qdrant, collection, vector_dim)
 
+    # Replace old chunks so metadata and visibility stay in sync.
     delete_vectors_by_record_id(qdrant=qdrant, record_id=record_id, collection=collection)
 
     chunks = chunk_by_words(text, chunk_words, chunk_overlap)
@@ -248,6 +249,9 @@ def upsert_vectors_by_record_id(
                 "owner_user_id": owner_user_id,
                 "is_public": is_public,
                 "text": chunk_text,
+                "title": title,
+                "created_at": created_at,
+                "modified_at": modified_at,
             },
         )
         qdrant.upsert(collection_name=collection, points=[point])

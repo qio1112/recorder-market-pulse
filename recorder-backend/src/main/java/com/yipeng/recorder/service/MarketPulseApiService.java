@@ -5,9 +5,12 @@ import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.yipeng.recorder.model.StockDailyHistory;
-import com.yipeng.recorder.prompt.BuiltInLlmTokenLimits;
-import com.yipeng.recorder.prompt.BuiltInPrompts;
+import com.yipeng.recorder.model.User;
+import com.yipeng.recorder.request.GenerateRecordLabelsRequest;
+import com.yipeng.recorder.request.LlmChatMessage;
 import com.yipeng.recorder.request.LlmChatRequest;
+import com.yipeng.recorder.response.ChatRecordDraftResponse;
+import com.yipeng.recorder.response.GenerateRecordLabelsResponse;
 import com.yipeng.recorder.response.OptionExpiryDatesResponse;
 import com.yipeng.recorder.response.OptionHistoryResponse;
 import com.yipeng.recorder.response.OptionParquetCombineResponse;
@@ -34,6 +37,7 @@ import org.springframework.web.client.RestTemplate;
 import com.yipeng.recorder.request.MarketPulseUpdateStockDataRequest;
 
 import java.time.Duration;
+import java.time.LocalDate;
 import java.util.*;
 
 @Service
@@ -45,6 +49,7 @@ public class MarketPulseApiService {
 
     private final RestTemplate restTemplate;
     private final RestTemplateBuilder restTemplateBuilder;
+    private final MarketPulseAuthTokenService authTokenService;
     private final ObjectMapper objectMapper = new ObjectMapper();
 
     @Value("${market.pulse.url}")
@@ -53,10 +58,12 @@ public class MarketPulseApiService {
     @Autowired
     public MarketPulseApiService(RestTemplate restTemplate,
                                  RestTemplateBuilder restTemplateBuilder,
-                                 SendEmailService sendEmailService) {
+                                 SendEmailService sendEmailService,
+                                 MarketPulseAuthTokenService authTokenService) {
         this.restTemplate = restTemplate;
         this.restTemplateBuilder = restTemplateBuilder;
         this.sendEmailService = sendEmailService;
+        this.authTokenService = authTokenService;
     }
 
     public ResponseEntity<String> getMarketPulseServerStatus() {
@@ -75,6 +82,22 @@ public class MarketPulseApiService {
         Map<String, Object> body = response.getBody();
         Object value = body == null ? null : body.get("is_trade_day");
         return value instanceof Boolean && (Boolean) value;
+    }
+
+    public LocalDate getMostRecentTradeDate() {
+        String url = marketPulseBaseUrl + "/most-recent-trade-date";
+        ResponseEntity<Map<String, String>> response = restTemplate.exchange(
+                url,
+                HttpMethod.GET,
+                null,
+                new ParameterizedTypeReference<Map<String, String>>() {
+                });
+        Map<String, String> body = response.getBody();
+        String tradeDate = body == null ? null : body.get("trade_date");
+        if (StringUtils.isBlank(tradeDate)) {
+            throw new IllegalStateException("Market Pulse did not return a most recent trade date.");
+        }
+        return LocalDate.parse(tradeDate);
     }
 
     public String runUpdateStockOptionDataApi(MarketPulseUpdateStockDataRequest request) {
@@ -242,11 +265,9 @@ public class MarketPulseApiService {
         logger.info("Calling Market Pulse stock news summary API: {}", url);
         RestTemplate longTimeoutRestTemplate = buildRestTemplateWithTimeouts(Duration.ofSeconds(10), Duration.ofMinutes(20));
         Map<String, Object> payload = new LinkedHashMap<>();
-        payload.put("summary_prompt", BuiltInPrompts.MARKET_NEWS_SUMMARY_SYSTEM_PROMPT);
-        payload.put("max_tokens", BuiltInLlmTokenLimits.MARKET_NEWS_SUMMARY_MAX_TOKENS);
         ResponseEntity<StockNewsSummaryResponse> response = longTimeoutRestTemplate.postForEntity(
                 url,
-                buildJsonRequest(payload),
+                buildAuthorizedJsonRequest(payload, authTokenService.issueSystemToken("llm")),
                 StockNewsSummaryResponse.class
         );
         StockNewsSummaryResponse body = response.getBody() == null ? new StockNewsSummaryResponse() : response.getBody();
@@ -254,20 +275,56 @@ public class MarketPulseApiService {
         return body;
     }
 
-    public LlmChatResponse chatWithLlm(LlmChatRequest request) {
-        return chatWithLlm(request, Duration.ofSeconds(120));
+    public LlmChatResponse chatWithLlm(LlmChatRequest request, User user) {
+        return chatWithLlm(request, user, Duration.ofSeconds(240));
     }
 
-    public LlmChatResponse chatWithLlm(LlmChatRequest request, Duration readTimeout) {
+    public LlmChatResponse chatWithLlm(LlmChatRequest request, User user, Duration readTimeout) {
         String url = marketPulseBaseUrl + "/llm/chat";
         logger.info("Calling Market Pulse LLM chat API: {}", url);
         RestTemplate llmTimeoutRestTemplate = buildRestTemplateWithTimeouts(Duration.ofSeconds(10), readTimeout);
         ResponseEntity<LlmChatResponse> response = llmTimeoutRestTemplate.postForEntity(
                 url,
-                buildJsonRequest(request),
+                buildAuthorizedJsonRequest(request, user, "llm"),
                 LlmChatResponse.class
         );
         return response.getBody() == null ? new LlmChatResponse("") : response.getBody();
+    }
+
+    public GenerateRecordLabelsResponse generateRecordLabels(GenerateRecordLabelsRequest request, User user) {
+        String url = marketPulseBaseUrl + "/llm/record-labels";
+        RestTemplate llmTimeoutRestTemplate = buildRestTemplateWithTimeouts(Duration.ofSeconds(10), Duration.ofMinutes(4));
+        ResponseEntity<GenerateRecordLabelsResponse> response = llmTimeoutRestTemplate.postForEntity(
+                url,
+                buildAuthorizedJsonRequest(request, user, "llm"),
+                GenerateRecordLabelsResponse.class
+        );
+        return response.getBody() == null ? new GenerateRecordLabelsResponse(List.of()) : response.getBody();
+    }
+
+    public ChatRecordDraftResponse createChatRecordDraft(List<LlmChatMessage> messages, User user) {
+        String url = marketPulseBaseUrl + "/llm/chat-record";
+        RestTemplate llmTimeoutRestTemplate = buildRestTemplateWithTimeouts(Duration.ofSeconds(10), Duration.ofMinutes(8));
+        ResponseEntity<ChatRecordDraftResponse> response = llmTimeoutRestTemplate.postForEntity(
+                url,
+                buildAuthorizedJsonRequest(Map.of("messages", messages == null ? List.of() : messages), user, "llm"),
+                ChatRecordDraftResponse.class
+        );
+        if (response.getBody() == null) {
+            throw new IllegalStateException("Market Pulse returned an empty chat-record draft");
+        }
+        return response.getBody();
+    }
+
+    public Map<String, Object> getLlmHealth() {
+        String url = marketPulseBaseUrl + "/llm/health";
+        ResponseEntity<Map<String, Object>> response = restTemplate.exchange(
+                url,
+                HttpMethod.GET,
+                null,
+                new ParameterizedTypeReference<>() {}
+        );
+        return response.getBody() == null ? Map.of("available", false) : response.getBody();
     }
 
     private HttpEntity<Map<String, List<String>>> buildSymbolsRequest(List<String> symbols) {
@@ -283,6 +340,17 @@ public class MarketPulseApiService {
     private <T> HttpEntity<T> buildJsonRequest(T body) {
         HttpHeaders headers = new HttpHeaders();
         headers.setContentType(MediaType.APPLICATION_JSON);
+        return new HttpEntity<>(body, headers);
+    }
+
+    private <T> HttpEntity<T> buildAuthorizedJsonRequest(T body, User user, String scope) {
+        return buildAuthorizedJsonRequest(body, authTokenService.issueForUser(user, scope));
+    }
+
+    private <T> HttpEntity<T> buildAuthorizedJsonRequest(T body, String token) {
+        HttpHeaders headers = new HttpHeaders();
+        headers.setContentType(MediaType.APPLICATION_JSON);
+        headers.setBearerAuth(token);
         return new HttpEntity<>(body, headers);
     }
 

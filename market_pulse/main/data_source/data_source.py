@@ -546,6 +546,13 @@ def is_today_trade_day_yf():
         return False
 
 
+def get_most_recent_trade_date_yf() -> str:
+    data = yf.Ticker("^SPX").history(period="10d")
+    if data.empty:
+        raise ValueError("No recent S&P 500 trade dates were returned by YFinance.")
+    return data.index.max().strftime('%Y-%m-%d')
+
+
 def get_current_minute_stock_price_json(symbols: list[str]):
     df = yf.download(tickers=symbols,
                      period="1d",  # e.g. "1d","5d","1mo","6mo","1y","max"

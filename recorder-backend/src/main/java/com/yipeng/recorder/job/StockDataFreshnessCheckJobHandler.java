@@ -28,8 +28,7 @@ public class StockDataFreshnessCheckJobHandler implements JobHandler {
 
     @Override
     public JobResult run(JobContext context) {
-        LocalDate today = LocalDate.now();
-        boolean todayTradeDay = marketPulseApiService.isTodayTradeDay();
+        LocalDate mostRecentTradeDate = marketPulseApiService.getMostRecentTradeDate();
         List<String> trackedSymbols = marketPulseApiService.getTrackedSymbols(false);
         Map<String, String> latestTradeDates = new LinkedHashMap<>();
         int missingCount = 0;
@@ -42,7 +41,7 @@ public class StockDataFreshnessCheckJobHandler implements JobHandler {
                 latestTradeDates.put(symbol, null);
             } else {
                 latestTradeDates.put(symbol, latestDate.toString());
-                if (todayTradeDay && latestDate.isBefore(today)) {
+                if (latestDate.isBefore(mostRecentTradeDate)) {
                     staleCount++;
                 }
             }
@@ -50,16 +49,20 @@ public class StockDataFreshnessCheckJobHandler implements JobHandler {
 
         Map<String, Object> details = new LinkedHashMap<>();
         details.put("checkedAt", java.time.ZonedDateTime.now().toString());
-        details.put("today", today.toString());
-        details.put("todayTradeDay", todayTradeDay);
+        details.put("mostRecentTradeDate", mostRecentTradeDate.toString());
         details.put("trackedSymbolCount", trackedSymbols.size());
         details.put("missingCount", missingCount);
         details.put("staleCount", staleCount);
         details.put("latestTradeDates", latestTradeDates);
-        return JobResult.of("Checked stock freshness: %d tracked, %d missing, %d stale.".formatted(
+
+        String summary = "Stock data freshness check: %d tracked, %d missing, %d stale.".formatted(
                 trackedSymbols.size(),
                 missingCount,
                 staleCount
-        ), details);
+        );
+        if (missingCount > 0 || staleCount > 0) {
+            throw new JobCheckException(summary, details);
+        }
+        return JobResult.of(summary, details);
     }
 }

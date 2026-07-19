@@ -1,14 +1,11 @@
 package com.yipeng.recorder.job;
 
-import com.yipeng.recorder.prompt.BuiltInLlmTokenLimits;
-import com.yipeng.recorder.request.LlmChatMessage;
-import com.yipeng.recorder.request.LlmChatRequest;
-import com.yipeng.recorder.response.LlmChatResponse;
 import com.yipeng.recorder.service.MarketPulseApiService;
 import org.springframework.stereotype.Component;
 
-import java.util.List;
+import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.Objects;
 
 @Component
 public class LlmHealthCheckJobHandler implements JobHandler {
@@ -26,21 +23,18 @@ public class LlmHealthCheckJobHandler implements JobHandler {
 
     @Override
     public JobResult run(JobContext context) {
-        LlmChatRequest request = new LlmChatRequest();
-        LlmChatMessage message = new LlmChatMessage();
-        message.setRole("user");
-        message.setContent("Reply with OK.");
-        request.setMessages(List.of(message));
-        request.setMaxTokens(BuiltInLlmTokenLimits.LLM_HEALTH_CHECK_MAX_TOKENS);
         long started = System.currentTimeMillis();
-        LlmChatResponse response = marketPulseApiService.chatWithLlm(request);
+        Map<String, Object> response = marketPulseApiService.getLlmHealth();
         long latencyMs = System.currentTimeMillis() - started;
-        return JobResult.of(
-                "LLM health check completed.",
-                Map.of(
-                        "latencyMs", latencyMs,
-                        "reply", response.getReply() == null ? "" : response.getReply()
-                )
-        );
+        boolean available = Boolean.TRUE.equals(response.get("available"));
+        Map<String, Object> details = new LinkedHashMap<>();
+        details.put("latencyMs", latencyMs);
+        details.put("available", available);
+        details.put("selectedProvider", Objects.toString(response.get("selected_provider"), ""));
+        details.put("selectedModel", Objects.toString(response.get("selected_model"), ""));
+        if (!available) {
+            throw new JobCheckException("LLM health check failed: no provider is available.", details);
+        }
+        return JobResult.of("LLM health check completed.", details);
     }
 }

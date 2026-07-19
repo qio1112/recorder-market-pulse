@@ -1,0 +1,15 @@
+use_default_settings: true
+
+general:
+  instance_name: Recorder Search
+
+search:
+  safe_search: 1
+  formats:
+    - html
+    - json
+
+server:
+  bind_address: "0.0.0.0"
+  limiter: false
+  secret_key: "overridden-by-SEARXNG_SECRET"

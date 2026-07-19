@@ -4,15 +4,12 @@ function toApiMessages(messages) {
   return messages.map(({ role, content }) => ({ role, content }));
 }
 
-export async function sendLlmChat(messages, { includeRelatedRecords = false, chatMode = null } = {}) {
-  const timeout = chatMode === 'RECORD_AGENT' ? 5 * 60 * 1000 : 3 * 60 * 1000;
+export async function sendLlmChat(messages) {
   const response = await http.post('/llm/chat', {
     messages: toApiMessages(messages),
-    temperature: 0.2,
-    includeRelatedRecords,
-    chatMode
+    temperature: 0.2
   }, {
-    timeout
+    timeout: 5 * 60 * 1000
   });
   return response.data;
 }

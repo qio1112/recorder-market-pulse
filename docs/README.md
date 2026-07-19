@@ -1,34 +1,25 @@
 # Recorder Technical Documentation
 
-This directory is for technical implementation reference only. It documents architecture, module boundaries, data flows, backend/frontend/Market Pulse internals, scheduling, admin operations, and other details future coding sessions need before changing code.
+These files are implementation notes for future coding work. They describe ownership, package layout, service contracts, and the main data flows. Module-level build instructions remain in each module's own `README.md`.
 
-User-facing introductions and basic run/build notes belong in the module `README.md` files outside this directory. Do not move product introductions, marketing copy, or general user onboarding into `/docs`.
+## Read First
 
-## Module Docs
+1. [System Architecture](./system-architecture.md) for service boundaries and deployment topology.
+2. The relevant module guide:
+   - [Recorder Backend](./recorder-backend.md)
+   - [Recorder Frontend](./recorder-frontend.md)
+   - [Market Pulse](./market-pulse.md)
+3. [Data Flows](./data-flows.md) when a change crosses service boundaries.
+4. [Scheduling and Admin Operations](./scheduling-and-admin.md) before changing jobs, checks, alerts, or Qdrant repair work.
 
-- [System Architecture](./system-architecture.md): repository layout, runtime services, frameworks, third-party libraries, and cross-service boundaries.
-- [Recorder Backend](./recorder-backend.md): Spring Boot API, persistence model, security, records, files, alerts, stock data, option data, LLM record helpers, scheduled market-news records, and Qdrant embedding integration.
-- [Recorder Frontend](./recorder-frontend.md): Vue application structure, routes, stores, API clients, record workflows, LLM chat/admin tools, portfolio charts, calendar, and option tools.
-- [Market Pulse](./market-pulse.md): FastAPI service, stock/option data collection, parquet readers/converters, configurable LLM client, yfinance news summaries, Qdrant vector search, and task entry points.
-- [Data Flows](./data-flows.md): end-to-end flows for login, record CRUD, semantic search, related records, LLM chat/records, jobs, market data, and deployment.
-- [Scheduling And Admin Operations](./scheduling-and-admin.md): current DB-backed admin job system, user record alerts, dashboard behavior, Qdrant background jobs, and timezone rules.
+## Runtime Components
 
-## Runtime Modules
+- `recorder-frontend`: Vue 3 browser application. It calls only Spring Boot `/api` endpoints.
+- `recorder-backend`: Spring Boot application authority for browser authentication, authorization, persistence, files, schedules, and jobs. It is a thin gateway for LLM and Market Pulse operations.
+- `market_pulse`: FastAPI service for market/option data, all LLM agents and prompts, web-search integration, and Qdrant operations.
+- `qdrant`: vector storage for chunked Recorder records.
+- `searxng` and `searxng-mcp`: internal web-search services used by Market Pulse agents.
 
-The repository has three application modules:
+## Documentation Rule
 
-- `recorder-backend`: Java 17 / Spring Boot backend and API gateway for app data.
-- `recorder-frontend`: Vue 3 SPA served during development by Vue CLI and in production as static assets.
-- `market_pulse`: Python / FastAPI service for market data, option data, LLM access/news summaries, and Qdrant-backed semantic search.
-
-The root `docker-compose.yml` runs `qdrant`, `market-pulse`, and `recorder-backend`. The backend depends on Market Pulse health and serves the API consumed by the frontend.
-
-## Before Changing Code
-
-For most future sessions, read these first:
-
-1. `system-architecture.md` for service boundaries and module ownership.
-2. `scheduling-and-admin.md` before touching jobs, alerts, admin tools, Qdrant background work, or timezone-sensitive schedule logic.
-3. The module doc for the code you are changing.
-
-Keep flow docs concise. Put detailed class behavior in the module docs and link mentally across files instead of repeating long rules in every flow.
+Document stable structure and ownership here. Avoid copying method-by-method implementation details or incident history; source code and tests remain the authority for low-level behavior.

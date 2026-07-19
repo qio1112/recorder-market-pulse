@@ -43,6 +43,7 @@ public class QdrantConsistencyCheckJobHandler implements JobHandler {
         int missingCount = 0;
         int staleCount = 0;
         int failedCheckCount = 0;
+        boolean qdrantReachable = true;
 
         try {
             Set<String> qdrantRecordIds = qdrantEmbeddingService.listRecordIds();
@@ -57,7 +58,8 @@ public class QdrantConsistencyCheckJobHandler implements JobHandler {
                 }
             }
         } catch (Exception e) {
-            failedCheckCount = recordIds.size();
+            qdrantReachable = false;
+            failedCheckCount = Math.max(1, recordIds.size());
         }
 
         long failedQdrantJobCount = jobExecutionRepository.findTop50ByOrderByCreatedAtDesc().stream()
@@ -74,11 +76,17 @@ public class QdrantConsistencyCheckJobHandler implements JobHandler {
         details.put("staleCount", staleCount);
         details.put("failedCheckCount", failedCheckCount);
         details.put("failedUpsertDeleteCount", failedQdrantJobCount);
-        return JobResult.of("Checked Qdrant consistency: %d records, %d missing, %d stale, %d failed checks.".formatted(
+        details.put("qdrantReachable", qdrantReachable);
+        String summary = "Qdrant consistency check: %d records, %d missing, %d stale, %d failed checks, %d failed update jobs.".formatted(
                 recordIds.size(),
                 missingCount,
                 staleCount,
-                failedCheckCount
-        ), details);
+                failedCheckCount,
+                failedQdrantJobCount
+        );
+        if (!qdrantReachable || missingCount > 0 || staleCount > 0) {
+            throw new JobCheckException(summary, details);
+        }
+        return JobResult.of(summary, details);
     }
 }
