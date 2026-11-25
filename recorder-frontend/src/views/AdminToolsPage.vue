@@ -154,6 +154,12 @@
                 <td>
                   <strong>{{ group.displayName }}</strong>
                   <small>{{ group.jobType }}</small>
+                  <small
+                    v-if="group.jobType === 'STOCK_AFTER_CLOSE_REFRESH' && group.latestExecution?.summary"
+                    class="latest-run-summary"
+                  >
+                    {{ group.latestExecution.summary }}
+                  </small>
                 </td>
                 <td>
                   <div class="schedule-list">
@@ -213,7 +219,75 @@
                       <span :class="['status-pill', statusClass(execution.status)]">{{ execution.status }}</span>
                     </button>
                   </div>
-                  <pre v-if="selectedExecutionForGroup(group)">{{ prettyExecution(selectedExecutionForGroup(group)) }}</pre>
+                  <div v-if="selectedExecutionForGroup(group)" class="execution-detail">
+                    <template v-if="stockSymbolDetails(selectedExecutionForGroup(group)).length">
+                      <div class="symbol-update-summary">
+                        <strong>{{ selectedExecutionForGroup(group).summary }}</strong>
+                        <span>{{ stockHistoryDetails(selectedExecutionForGroup(group)).deletedRows ?? 0 }} rows deleted</span>
+                        <span>{{ stockHistoryDetails(selectedExecutionForGroup(group)).addedRows ?? 0 }} rows added</span>
+                      </div>
+                      <div class="symbol-update-table-wrap">
+                        <table class="symbol-update-table">
+                          <thead>
+                            <tr>
+                              <th>Symbol</th>
+                              <th>Action</th>
+                              <th>DB latest</th>
+                              <th>API latest</th>
+                              <th>DB previous</th>
+                              <th>API previous</th>
+                              <th>DB latest check</th>
+                              <th>DB previous check</th>
+                              <th>DB rows</th>
+                              <th>API rows</th>
+                              <th>Deleted</th>
+                              <th>Added</th>
+                            </tr>
+                          </thead>
+                          <tbody>
+                            <tr
+                              v-for="symbolDetail in stockSymbolDetails(selectedExecutionForGroup(group))"
+                              :key="symbolDetail.symbol"
+                            >
+                              <td><strong>{{ symbolDetail.symbol }}</strong></td>
+                              <td>
+                                <span :class="['symbol-action', stockActionClass(symbolDetail.action)]">
+                                  {{ formatStockAction(symbolDetail.action) }}
+                                </span>
+                              </td>
+                              <td>{{ symbolDetail.databaseLatestDate || '-' }}</td>
+                              <td>{{ symbolDetail.apiLatestDate || '-' }}</td>
+                              <td>{{ symbolDetail.databasePreviousDate || '-' }}</td>
+                              <td>{{ symbolDetail.apiPreviousDate || '-' }}</td>
+                              <td class="comparison-cell">
+                                <span>{{ formatDateComparison(symbolDetail.databaseLatestComparison) }}</span>
+                                <small v-if="symbolDetail.databaseLatestValueDifference">
+                                  {{ symbolDetail.databaseLatestValueDifference }}
+                                </small>
+                              </td>
+                              <td class="comparison-cell">
+                                <span>{{ formatDateComparison(symbolDetail.databasePreviousComparison) }}</span>
+                                <small v-if="symbolDetail.databasePreviousValueDifference">
+                                  {{ symbolDetail.databasePreviousValueDifference }}
+                                </small>
+                              </td>
+                              <td>{{ symbolDetail.databaseRowCount ?? '-' }}</td>
+                              <td>{{ symbolDetail.apiRowCount ?? '-' }}</td>
+                              <td>{{ symbolDetail.rowsDeleted ?? 0 }}</td>
+                              <td>{{ symbolDetail.rowsAdded ?? 0 }}</td>
+                            </tr>
+                          </tbody>
+                        </table>
+                      </div>
+                    </template>
+                    <details
+                      class="execution-raw"
+                      :open="!stockSymbolDetails(selectedExecutionForGroup(group)).length"
+                    >
+                      <summary>Raw execution details</summary>
+                      <pre>{{ prettyExecution(selectedExecutionForGroup(group)) }}</pre>
+                    </details>
+                  </div>
                 </td>
               </tr>
             </template>
@@ -649,6 +723,49 @@ export default {
         parameters: this.parseJson(execution.parametersJson)
       }, null, 2);
     },
+    stockHistoryDetails(execution) {
+      const details = this.parseJson(execution?.detailsJson);
+      if (!details || typeof details !== 'object' || Array.isArray(details)) return {};
+      const dailyHistory = details.dailyHistory;
+      return dailyHistory && typeof dailyHistory === 'object' && !Array.isArray(dailyHistory)
+        ? dailyHistory
+        : {};
+    },
+    stockSymbolDetails(execution) {
+      const symbols = this.stockHistoryDetails(execution).symbols;
+      return Array.isArray(symbols) ? symbols : [];
+    },
+    formatStockAction(action) {
+      const labels = {
+        NO_CHANGE: 'No change',
+        STALE_API_NO_CHANGE: 'Stale API skipped',
+        INCOMPLETE_API_NO_CHANGE: 'Incomplete API skipped',
+        EMPTY_API_NO_CHANGE: 'Empty API skipped',
+        APPEND_LATEST: 'Append latest',
+        REPLACE_LATEST: 'Replace latest',
+        REFRESH_RECENT: 'Refresh recent',
+        FULL_REWRITE: 'Full rewrite',
+        NEW_SYMBOL_FULL_INSERT: 'New symbol'
+      };
+      return labels[action] || action || 'Unknown';
+    },
+    formatDateComparison(comparison) {
+      const labels = {
+        MATCH: 'Match',
+        VALUE_MISMATCH: 'Value mismatch',
+        DATE_NOT_RETURNED: 'Date missing',
+        NOT_AVAILABLE: '-'
+      };
+      return labels[comparison] || comparison || '-';
+    },
+    stockActionClass(action) {
+      if (action === 'NO_CHANGE') return 'unchanged';
+      if (['STALE_API_NO_CHANGE', 'INCOMPLETE_API_NO_CHANGE', 'EMPTY_API_NO_CHANGE'].includes(action)) return 'skipped';
+      if (action === 'APPEND_LATEST') return 'appended';
+      if (['REPLACE_LATEST', 'REFRESH_RECENT'].includes(action)) return 'replaced';
+      if (['FULL_REWRITE', 'NEW_SYMBOL_FULL_INSERT'].includes(action)) return 'rewritten';
+      return '';
+    },
     parseJson(value) {
       if (!value) return {};
       try {
@@ -894,6 +1011,12 @@ export default {
   display: block;
 }
 
+.job-table .latest-run-summary {
+  margin-top: 0.2rem;
+  color: #334e68;
+  line-height: 1.25;
+}
+
 .schedule-list {
   display: flex;
   flex-wrap: wrap;
@@ -1063,6 +1186,116 @@ export default {
   border-radius: 4px;
   font-size: 0.78rem;
   max-height: 18rem;
+}
+
+.execution-detail {
+  margin-top: 0.5rem;
+}
+
+.symbol-update-summary {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.45rem 1rem;
+  align-items: center;
+  margin-bottom: 0.45rem;
+  color: #334e68;
+  font-size: 0.82rem;
+}
+
+.symbol-update-summary strong {
+  flex: 1 1 100%;
+  color: #102a43;
+}
+
+.symbol-update-table-wrap {
+  overflow-x: auto;
+}
+
+.symbol-update-table {
+  width: 100%;
+  min-width: 1180px;
+  border-collapse: collapse;
+  background: #fff;
+  font-size: 0.78rem;
+}
+
+.symbol-update-table th,
+.symbol-update-table td {
+  padding: 0.35rem 0.4rem;
+  border: 1px solid #d9e2ec;
+  text-align: left;
+  white-space: nowrap;
+}
+
+.symbol-update-table th {
+  color: #52606d;
+  background: #f1f5f9;
+  text-transform: uppercase;
+  font-size: 0.7rem;
+}
+
+.symbol-update-table .comparison-cell {
+  min-width: 11rem;
+  max-width: 18rem;
+  white-space: normal;
+}
+
+.comparison-cell span,
+.comparison-cell small {
+  display: block;
+}
+
+.comparison-cell small {
+  margin-top: 0.15rem;
+  color: #991b1b;
+  line-height: 1.25;
+}
+
+.symbol-action {
+  display: inline-block;
+  min-width: 5.8rem;
+  padding: 0.15rem 0.32rem;
+  border-radius: 3px;
+  background: #e2e8f0;
+  color: #475569;
+  font-weight: 700;
+  text-align: center;
+}
+
+.symbol-action.unchanged {
+  background: #f1f5f9;
+  color: #52606d;
+}
+
+.symbol-action.appended {
+  background: #dcfce7;
+  color: #166534;
+}
+
+.symbol-action.replaced {
+  background: #fef3c7;
+  color: #92400e;
+}
+
+.symbol-action.skipped {
+  background: #fef3c7;
+  color: #92400e;
+}
+
+.symbol-action.rewritten {
+  background: #fee2e2;
+  color: #991b1b;
+}
+
+.execution-raw {
+  margin-top: 0.5rem;
+  color: #52606d;
+  font-size: 0.8rem;
+}
+
+.execution-raw summary {
+  cursor: pointer;
+  margin-bottom: 0.35rem;
 }
 
 @keyframes spin {

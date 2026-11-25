@@ -156,6 +156,7 @@ public class MarketPulseApiService {
             data.forEach(response -> {
                 stockHistoryBySymbolFromApi.put(response.getSymbol(), response.convertToStockDailyHistory());
             });
+            symbols.forEach(symbol -> stockHistoryBySymbolFromApi.putIfAbsent(symbol, List.of()));
         } catch (JsonProcessingException e) {
             throw new RuntimeException("Not able to parse response to json: " + apiResponse);
         }

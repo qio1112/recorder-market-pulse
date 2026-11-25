@@ -47,7 +47,7 @@ services:
       dockerfile: Dockerfile
       args:
         APP_TIMEZONE: ${APP_TIMEZONE}
-    image: yipeng6257/market-pulse-api:v5.1
+    image: yipeng6257/market-pulse-api:v5.2
     container_name: market-pulse-api
     restart: unless-stopped
     env_file: .env
@@ -76,7 +76,7 @@ services:
         APP_TIMEZONE: ${APP_TIMEZONE}
         BACKEND_APP_LOG_PATH: ${BACKEND_APP_LOG_PATH}
         BACKEND_APP_FILE_PATH: ${BACKEND_APP_FILE_PATH}
-    image: yipeng6257/recorder-backend:v5.1
+    image: yipeng6257/recorder-backend:v5.2
     container_name: recorder-backend
     restart: unless-stopped
     env_file: .env

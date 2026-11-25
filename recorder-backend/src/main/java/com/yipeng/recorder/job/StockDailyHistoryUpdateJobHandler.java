@@ -3,6 +3,7 @@ package com.yipeng.recorder.job;
 import com.yipeng.recorder.service.CronService;
 import org.springframework.stereotype.Component;
 
+import java.util.LinkedHashMap;
 import java.util.Map;
 
 @Component
@@ -24,7 +25,11 @@ public class StockDailyHistoryUpdateJobHandler implements JobHandler {
         String timeName = getStringParam(context, "timeName", "manual");
         CronService.StockJobResult result = cronService.updateStockDailyHistory(timeName);
         cronService.sendStockJobEmail(timeName, java.util.List.of(result));
-        return JobResult.of(result.name(), Map.of("timeName", timeName, "detail", result.detail()));
+        Map<String, Object> details = new LinkedHashMap<>();
+        details.put("timeName", timeName);
+        details.put("detail", result.detail());
+        details.put("dailyHistory", result.details());
+        return JobResult.of(result.detail(), details);
     }
 
     private String getStringParam(JobContext context, String key, String defaultValue) {

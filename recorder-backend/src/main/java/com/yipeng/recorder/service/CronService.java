@@ -19,10 +19,12 @@ import org.springframework.stereotype.Service;
 
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.time.format.DateTimeFormatter;
 import java.util.concurrent.CompletableFuture;
+import java.util.stream.Collectors;
 
 @Service
 public class CronService {
@@ -65,12 +67,48 @@ public class CronService {
         String today = dateTimeUtils.getCurrentDateString();
         String fullTimeName = today + " " + timeName;
         Map<String, List<StockDailyHistory>> stockDailyHistory = this.marketPulseApiService.getStockDailyHistory(null); // use default tracked symbols
-        this.stockDailyHistoryService.updateStockDailyHistoryDatabase(stockDailyHistory);
-        logger.info("Updated daily stock data: " + fullTimeName + "\n symbols: " + StringUtils.join(stockDailyHistory.keySet(), ","));
+        StockDailyHistoryService.StockDailyHistoryUpdateResult updateResult =
+                this.stockDailyHistoryService.updateStockDailyHistoryDatabase(stockDailyHistory);
+        String detail = formatStockDailyHistoryUpdateSummary(updateResult);
+        Map<String, Object> details = new LinkedHashMap<>();
+        details.put("deletedRows", updateResult.deletedRows());
+        details.put("addedRows", updateResult.addedRows());
+        details.put("symbols", updateResult.symbols());
+        logger.info("Updated daily stock data: {}. {}", fullTimeName, detail);
         return new StockJobResult(
                 "Update stock daily history",
-                "Update stock daily history for symbols: " + StringUtils.join(stockDailyHistory.keySet(), ",")
+                detail,
+                details
         );
+    }
+
+    private String formatStockDailyHistoryUpdateSummary(
+            StockDailyHistoryService.StockDailyHistoryUpdateResult updateResult
+    ) {
+        Map<String, Long> actionCounts = updateResult.symbols().stream()
+                .collect(Collectors.groupingBy(
+                        StockDailyHistoryService.SymbolUpdateDetail::action,
+                        Collectors.counting()
+                ));
+        long staleApiCount = actionCounts.getOrDefault("STALE_API_NO_CHANGE", 0L);
+        long incompleteApiCount = actionCounts.getOrDefault("INCOMPLETE_API_NO_CHANGE", 0L)
+                + actionCounts.getOrDefault("EMPTY_API_NO_CHANGE", 0L);
+        return ("Updated %d symbols: %d unchanged, %d appended, %d latest replaced, %d recent refreshed, "
+                + "%d full rewrites, "
+                + "%d new inserts, %d stale API skipped, %d incomplete API skipped, ")
+                .formatted(
+                        updateResult.symbols().size(),
+                        actionCounts.getOrDefault("NO_CHANGE", 0L),
+                        actionCounts.getOrDefault("APPEND_LATEST", 0L),
+                        actionCounts.getOrDefault("REPLACE_LATEST", 0L),
+                        actionCounts.getOrDefault("REFRESH_RECENT", 0L),
+                        actionCounts.getOrDefault("FULL_REWRITE", 0L),
+                        actionCounts.getOrDefault("NEW_SYMBOL_FULL_INSERT", 0L),
+                        staleApiCount,
+                        incompleteApiCount
+                )
+                + "rows deleted: %d, rows added: %d."
+                .formatted(updateResult.deletedRows(), updateResult.addedRows());
     }
 
 
@@ -102,7 +140,10 @@ public class CronService {
         this.sendTaskEmail(subject, content);
     }
 
-    public record StockJobResult(String name, String detail) {
+    public record StockJobResult(String name, String detail, Map<String, Object> details) {
+        public StockJobResult(String name, String detail) {
+            this(name, detail, Map.of());
+        }
     }
 
     public void combineExpiredOptionParquetFilesJob(String timeName) {

@@ -20,6 +20,8 @@ from main.utils.path_utils import get_resources_path
 
 logger = setup_logging(__name__)
 
+FULL_DAILY_HISTORY_START_DATE = "1900-01-01"
+
 
 class StockPriceData:
 
@@ -582,32 +584,86 @@ def get_current_minute_stock_price_json(symbols: list[str]):
     return json.dumps(result)
 
 
-def get_stock_price_day_history_json(symbols: list[str]):
-    df = yf.download(tickers=symbols,
-                     period="max",  # e.g. "1d","5d","1mo","6mo","1y","max"
-                     interval="1d",  # e.g. "1m","5m","15m","1h","1d"
-                     group_by="ticker",  # keeps tickers separated in columns
-                     prepost=False,  # False = regular market hours only
-                     auto_adjust=True
-                     )
+def get_stock_price_day_history_json(symbols: list[str], end_date: str = None):
+    normalized_symbols = list(dict.fromkeys(symbol.strip().upper() for symbol in symbols if symbol and symbol.strip()))
+    if not normalized_symbols:
+        return json.dumps({"InvalidSymbols": [], "Data": []})
+    # yfinance treats end as exclusive, so tomorrow includes every daily bar available today.
+    history_end_date = end_date or (
+        datetime.datetime.now().astimezone().date() + datetime.timedelta(days=1)
+    ).isoformat()
+    logger.info(
+        "Fetching full adjusted daily yfinance history for %s from %s through exclusive end %s",
+        normalized_symbols,
+        FULL_DAILY_HISTORY_START_DATE,
+        history_end_date,
+    )
+    df = yf.download(
+        tickers=normalized_symbols,
+        start=FULL_DAILY_HISTORY_START_DATE,
+        end=history_end_date,
+        interval="1d",
+        group_by="ticker",
+        prepost=False,
+        actions=False,
+        auto_adjust=True,
+        repair=True,
+        keepna=False,
+        ignore_tz=True,
+        threads=True,
+        progress=False,
+        timeout=30,
+    )
     symbols_not_found = []
     stock_price_by_symbol = []
-    for sym in symbols:
-        sub = df[sym].dropna().reset_index()
-        if sub.empty:
+    required_columns = ["Open", "High", "Low", "Close", "Volume"]
+    for sym in normalized_symbols:
+        sub = _get_downloaded_symbol_history(df, sym)
+        if sub.empty or not set(required_columns).issubset(sub.columns):
+            if not sub.empty:
+                logger.warning("Yfinance daily history for %s is missing required OHLCV columns", sym)
             symbols_not_found.append(sym)
+        else:
+            sub = sub.sort_index()
+            sub = sub[~sub.index.duplicated(keep="last")]
+            sub = sub.dropna(subset=required_columns)
+            sub.index.name = "Date"
+            sub = sub.reset_index()
+        if sub.empty:
+            if sym not in symbols_not_found:
+                symbols_not_found.append(sym)
         else:
             sub["Date"] = sub["Date"].dt.strftime("%Y-%m-%d")
             sub = sub.rename(columns={"Date": "Datetime"})
+            logger.info(
+                "Fetched yfinance daily history for %s: rows=%s, firstDate=%s, latestDate=%s",
+                sym,
+                len(sub),
+                sub["Datetime"].iloc[0],
+                sub["Datetime"].iloc[-1],
+            )
+            output = sub[["Datetime", *required_columns]]
             stock_price_by_symbol.append({
                 "Symbol": sym,
-                **sub.to_dict(orient="list")
+                **output.to_dict(orient="list")
             })
     result = {
         "InvalidSymbols": symbols_not_found,
         "Data": stock_price_by_symbol
     }
     return json.dumps(result)
+
+
+def _get_downloaded_symbol_history(df: pd.DataFrame, symbol: str) -> pd.DataFrame:
+    if df is None or df.empty:
+        return pd.DataFrame()
+    if not isinstance(df.columns, pd.MultiIndex):
+        return df.copy()
+    if symbol in df.columns.get_level_values(0):
+        return df[symbol].copy()
+    if symbol in df.columns.get_level_values(1):
+        return df.xs(symbol, axis=1, level=1).copy()
+    return pd.DataFrame()
 
 
 def get_fear_greed_index_cnn(update_file: bool = False):
