@@ -20,8 +20,7 @@ import java.util.Set;
 public class BuiltInJobSeeder {
 
     private static final Logger logger = LoggerFactory.getLogger(BuiltInJobSeeder.class);
-    private static final Set<String> OBSOLETE_BUILT_IN_JOB_KEYS = Set.of(
-            "option-partition-check", "fear-greed-close-refresh-2100");
+    private static final Set<String> OBSOLETE_BUILT_IN_JOB_KEYS = Set.of("option-partition-check");
 
     private final ScheduledJobConfigRepository scheduledJobConfigRepository;
 

@@ -3,20 +3,16 @@ package com.yipeng.recorder.job;
 import com.yipeng.recorder.service.CronService;
 import org.springframework.stereotype.Component;
 
-import java.util.ArrayList;
 import java.util.LinkedHashMap;
-import java.util.List;
 import java.util.Map;
 
 @Component
 public class StockAfterCloseRefreshJobHandler implements JobHandler {
 
     private final CronService cronService;
-    private final FearGreedStockJobStep fearGreedStep;
 
-    public StockAfterCloseRefreshJobHandler(CronService cronService, FearGreedStockJobStep fearGreedStep) {
+    public StockAfterCloseRefreshJobHandler(CronService cronService) {
         this.cronService = cronService;
-        this.fearGreedStep = fearGreedStep;
     }
 
     @Override
@@ -29,18 +25,12 @@ public class StockAfterCloseRefreshJobHandler implements JobHandler {
         String timeName = getStringParam(context, "timeName", "manual");
         CronService.StockJobResult optionResult = cronService.updateStockOptionDataJob(timeName);
         CronService.StockJobResult historyResult = cronService.updateStockDailyHistory(timeName);
-        List<CronService.StockJobResult> emailResults = new ArrayList<>(List.of(optionResult, historyResult));
+        cronService.sendStockJobEmail(timeName, java.util.List.of(optionResult, historyResult));
         Map<String, Object> details = new LinkedHashMap<>();
         details.put("timeName", timeName);
         details.put("optionDataDetail", optionResult.detail());
         details.put("dailyHistoryDetail", historyResult.detail());
         details.put("dailyHistory", historyResult.details());
-        CronService.StockJobResult fearGreedResult = fearGreedStep.run(context);
-        if (fearGreedResult != null) {
-            emailResults.add(fearGreedResult);
-            details.put("fearGreed", fearGreedResult.details());
-        }
-        cronService.sendStockJobEmail(timeName, emailResults);
         return JobResult.of(
                 "Stock after-close refresh completed. " + historyResult.detail(),
                 details

@@ -10,7 +10,6 @@ import com.yipeng.recorder.request.GenerateRecordLabelsRequest;
 import com.yipeng.recorder.request.LlmChatMessage;
 import com.yipeng.recorder.request.LlmChatRequest;
 import com.yipeng.recorder.response.ChatRecordDraftResponse;
-import com.yipeng.recorder.response.FearGreedIndexResponse;
 import com.yipeng.recorder.response.GenerateRecordLabelsResponse;
 import com.yipeng.recorder.response.OptionExpiryDatesResponse;
 import com.yipeng.recorder.response.OptionHistoryResponse;
@@ -30,17 +29,13 @@ import org.springframework.core.ParameterizedTypeReference;
 import org.springframework.http.HttpEntity;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpMethod;
-import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
 import org.springframework.stereotype.Service;
-import org.springframework.web.client.RestClientException;
 import org.springframework.web.client.RestTemplate;
-import org.springframework.web.server.ResponseStatusException;
 
 import com.yipeng.recorder.request.MarketPulseUpdateStockDataRequest;
 
-import java.math.BigDecimal;
 import java.time.Duration;
 import java.time.LocalDate;
 import java.util.*;
@@ -261,27 +256,9 @@ public class MarketPulseApiService {
         return body;
     }
 
-    public FearGreedIndexResponse getFearGreedIndex() {
-        return getFearGreedIndex(false);
-    }
-
-    public FearGreedIndexResponse getFearGreedIndex(boolean current) {
-        String url = marketPulseBaseUrl + "/fear-greed-index?update_file=false";
-        if (current) {
-            url += "&current=true";
-        }
-        FearGreedIndexResponse reading;
-        try {
-            RestTemplate client = buildRestTemplateWithTimeouts(Duration.ofSeconds(5), Duration.ofSeconds(25));
-            reading = client.getForObject(url, FearGreedIndexResponse.class);
-        } catch (RestClientException exc) {
-            throw new ResponseStatusException(HttpStatus.BAD_GATEWAY, "Unable to fetch the Fear & Greed Index", exc);
-        }
-        if (reading == null || reading.tradeDate() == null || reading.score() == null
-                || reading.score().signum() < 0 || reading.score().compareTo(BigDecimal.valueOf(100)) > 0) {
-            throw new ResponseStatusException(HttpStatus.BAD_GATEWAY, "Market Pulse returned an invalid Fear & Greed reading");
-        }
-        return reading;
+    public ResponseEntity<String> getFearGreedIndex() {
+        String url = marketPulseBaseUrl + "/fear-greed-index";
+        return restTemplate.getForEntity(url, String.class);
     }
 
     public StockNewsSummaryResponse getTrackedStockNewsSummary() {

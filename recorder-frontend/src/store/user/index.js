@@ -7,15 +7,11 @@ export default {
   namespaced: true,
   state() {
     const existingToken = localStorage.getItem('token');
-    const tokenInfo = existingToken ? parseJwtInfo(existingToken) : null;
-    const isAuthenticated = tokenInfo !== null && !tokenInfo.expired;
-    if (tokenInfo?.expired) {
-      localStorage.removeItem('token');
-    }
+    const tokenInfo = parseJwtInfo(existingToken);
     return {
-      isAuthenticated,
-      jwtToken: isAuthenticated ? tokenInfo.token : '',
-      username: isAuthenticated ? tokenInfo.username : '',
+      isAuthenticated: !tokenInfo.expired,
+      jwtToken: tokenInfo.token,
+      username: tokenInfo.username,
       isAdmin: false,
       userInfoLoaded: false
     };
@@ -52,7 +48,6 @@ export default {
         context.commit('userLogin', {...payload, jwtToken: jwtToken});
         await context.dispatch('loadUserInfo');
       } else {
-        localStorage.removeItem('token');
         localStorage.removeItem(OPTION_HISTORY_SELECTION_STORAGE_KEY);
         localStorage.removeItem(LLM_CHAT_HISTORY_STORAGE_KEY);
         context.dispatch('optionHistory/clearCache', null, { root: true });

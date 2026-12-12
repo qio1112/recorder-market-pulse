@@ -31,7 +31,6 @@ The former Java LLM agent and prompt implementations have been removed. Do not r
 - `RecFileController`: authenticated file download.
 - `LabelController`: label queries.
 - `StockDataController`: stock-history APIs and administrative Market Pulse operations.
-- `MarketStatusController`: authenticated market history and admin Fear & Greed refresh.
 - `OptionDataController`: option symbols, expiry dates, history, and maintenance proxies.
 - `LlmController`: admin authorization plus thin Market Pulse delegation.
 - `AdminToolsController`: job dashboard, schedules, execution history, and manual triggers.
@@ -111,10 +110,6 @@ Current check success rules:
 - Option freshness: on a trade day, the latest successful after-close refresh must be from today, at least one option symbol must exist, and every symbol must have expiry data.
 
 See [Scheduling and Admin Operations](./scheduling-and-admin.md) for lifecycle details.
-
-## Market Status
-
-`GET /api/market-status` reads daily closes for `^SPX`, `DX-Y.NYB`, `^VIX`, and `^TNX` from stock history and close observations from `fear_greed_reading`. Each series is sorted by trade date. Spring Boot fetches CNN readings through Market Pulse with file updates disabled and stores one reading per trade date and market period. The admin refresh at `POST /api/market-status/fear-greed/refresh` saves `CLOSE`. The weekday stock jobs capture `OPEN` at 10:05, `NOON` at 13:30, and `CLOSE` at 16:30 ET.
 
 ## Market-News Record Creation
 

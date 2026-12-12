@@ -30,12 +30,6 @@
             </router-link>
           </li>
           <li>
-            <router-link to="/tools/market-status">
-              <span class="tool-title">Market Status</span>
-              <span class="tool-description">S&amp;P 500 and Fear &amp; Greed history</span>
-            </router-link>
-          </li>
-          <li>
             <router-link to="/tools/option-return">
               <span class="tool-title">Option Return</span>
               <span class="tool-description">Options position analysis</span>

@@ -31,15 +31,13 @@ There is intentionally no `main/ml` or `main/news` package. Qdrant embeddings li
 
 | Router | Main endpoints | Purpose |
 | --- | --- | --- |
-| `stock_api.py` | `/health`, `/stock-symbols`, `/stock-daily-history`, `/most-recent-trade-date`, `/update-stock-data`, `/fear-greed-index` | Process health and stock-data operations |
+| `stock_api.py` | `/health`, `/stock-symbols`, `/stock-daily-history`, `/most-recent-trade-date`, `/update-stock-data` | Process health and stock-data operations |
 | `option_api.py` | `/options/**` | Option symbols, expiries, history, and parquet tasks |
 | `qdrant_api.py` | `/qdrant/upsert`, `/query`, `/delete`, `/exists`, `/record-ids` | Protected vector operations |
 | `llm_api.py` | `/llm/chat`, `/record-labels`, `/chat-record`, `/health` | Typed LLM workflows and provider health |
 | `news_api.py` | `/news/stock-summary` | Typed per-symbol news agent workflow |
 
 `/health` only shows that FastAPI is running. `/llm/health` invokes each configured model provider and reports availability plus the selected provider/model.
-
-Spring Boot uses `GET /fear-greed-index?update_file=false` to retrieve the CNN score and trading date for database persistence. The scheduled captures also pass `current=true` to select the headline score and its observation timestamp.
 
 ## LLM Package
 

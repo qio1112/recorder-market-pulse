@@ -8,7 +8,6 @@ import UserAccountInfo from '../views/UserAccountInfo.vue'
 import AddNewRecord from '../views/AddNewRecord.vue'
 import EditRecord from '../views/EditRecord.vue'
 import PortfolioPage from '../views/PortfolioPage.vue'
-import MarketStatusPage from '../views/MarketStatusPage.vue'
 import OptionReturn from '../views/OptionReturn.vue'
 import OptionHistoryPage from '../views/OptionHistoryPage.vue'
 import ScheduledRecordsPage from '../views/ScheduledRecordsPage.vue'
@@ -37,7 +36,6 @@ const router = createRouter({
     { path: '/option-return', redirect: '/tools/option-return', meta: { requiresAuth: true } },
     { path: '/option-history', redirect: '/tools/option-history', meta: { requiresAuth: true } },
     { path: '/tools/portfolio', component: PortfolioPage, meta: { requiresAuth: true } },
-    { path: '/tools/market-status', component: MarketStatusPage, meta: { requiresAuth: true } },
     { path: '/tools/option-return', component: OptionReturn, meta: { requiresAuth: true } },
     { path: '/tools/option-history', component: OptionHistoryPage, meta: { requiresAuth: true } },
     { path: '/tools/scheduled-records', component: ScheduledRecordsPage, meta: { requiresAuth: true } },

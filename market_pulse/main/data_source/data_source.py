@@ -5,11 +5,9 @@ import yfinance as yf
 import pandas as pd
 import os
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
-from dataclasses import dataclass
 import datetime
 import json
 import requests
-from zoneinfo import ZoneInfo
 
 from main.data_source.option_format_conversion import DEFAULT_WORKERS
 from main.data_source.option_enrichment import (
@@ -668,21 +666,7 @@ def _get_downloaded_symbol_history(df: pd.DataFrame, symbol: str) -> pd.DataFram
     return pd.DataFrame()
 
 
-@dataclass(frozen=True)
-class FearGreedIndexReading:
-    trade_date: datetime.date
-    score: float
-    value: str
-
-
-def get_fear_greed_index_cnn(update_file: bool = False) -> str | None:
-    reading = get_fear_greed_index_reading_cnn(update_file=update_file)
-    return reading.value if reading is not None else None
-
-
-def get_fear_greed_index_reading_cnn(
-    update_file: bool = False, *, current: bool = False
-) -> FearGreedIndexReading | None:
+def get_fear_greed_index_cnn(update_file: bool = False):
     URL = "https://production.dataviz.cnn.io/index/fearandgreed/graphdata"
 
     HEADERS = {
@@ -698,38 +682,23 @@ def get_fear_greed_index_reading_cnn(
         "Connection": "keep-alive",
     }
     try:
-        resp = requests.get(URL, headers=HEADERS, timeout=(5, 10))
+        resp = requests.get(URL, headers=HEADERS)
         resp.raise_for_status()
         data = resp.json()
 
-        if current:
-            latest = data["fear_and_greed"]
-            timestamp = datetime.datetime.fromisoformat(latest["timestamp"])
-            if timestamp.tzinfo is None:
-                raise ValueError("CNN Fear & Greed timestamp has no time zone")
-            score = float(latest["score"])
-        else:
-            latest = data["fear_and_greed_historical"]["data"][-1]
-            timestamp = datetime.datetime.fromtimestamp(latest["x"] / 1000, datetime.timezone.utc)
-            score = float(latest["y"])
-        if not 0 <= score <= 100:
-            raise ValueError("CNN Fear & Greed score is outside the 0–100 range")
-    except (requests.RequestException, KeyError, IndexError, TypeError, ValueError, OverflowError, OSError) as exc:
-        logger.error("Error fetching Fear & Greed Index data: %s", exc)
+        points = data["fear_and_greed_historical"]["data"]
+        latest = points[-1]
+        timestamp = datetime.datetime.fromtimestamp(latest["x"] / 1000)
+        value = latest["y"]
+    except Exception as e:
+        logger.error(f"Error fetching Fear & Greed Index data: {e}")
         return None
-
-    # CNN dates its historical daily points at UTC midnight. Other timestamps are observation times.
-    if not current and timestamp.time() == datetime.time():
-        trade_date = timestamp.date()
-    else:
-        trade_date = timestamp.astimezone(ZoneInfo("America/New_York")).date()
-    local_timestamp = timestamp.astimezone().replace(tzinfo=None)
-    value = f"{local_timestamp}, {score:.2f}"
+    result = f"{timestamp}, {value:.2f}"
 
     if update_file:
         file_path = get_resources_path("fear_greed_index_cnn.txt")
         with open(file_path, "a") as f:
-            f.write(value + "\n")
+            f.write(result + "\n")
         logger.info(f"Fear & Greed Index (CNN) updated to {file_path}")
 
-    return FearGreedIndexReading(trade_date=trade_date, score=score, value=value)
+    return result
