@@ -50,7 +50,9 @@ class StockAfterCloseRefreshJobHandlerTests {
                 ));
         JobContext context = new JobContext(null, null, Map.of("timeName", "16:30"), null, null);
 
-        JobResult result = new StockAfterCloseRefreshJobHandler(cronService).run(context);
+        JobResult result = new StockAfterCloseRefreshJobHandler(
+                cronService, mock(FearGreedStockJobStep.class)
+        ).run(context);
 
         assertEquals("Stock after-close refresh completed. Updated 1 symbol.", result.summary());
         assertSame(dailyHistoryDetails, result.details().get("dailyHistory"));

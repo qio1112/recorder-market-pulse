@@ -10,7 +10,7 @@ const http = axios.create({
 http.interceptors.request.use(
   (config) => {
     const token = store.getters['user/getJwtToken'];
-    if (token) {
+    if (token && config.url !== '/auth/authenticate') {
       config.headers.Authorization = `Bearer ${token}`;
     }
     return config

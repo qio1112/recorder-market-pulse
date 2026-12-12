@@ -32,7 +32,7 @@ The frontend must never call Market Pulse port 8000 or internal Compose service 
 
 - `/records`, `/records/:recordID`, `/add-record`, `/edit-record/:recordID`: record workflows.
 - `/calendar/:month`: calendar view.
-- `/tools/portfolio`, `/tools/option-return`, `/tools/option-history`: investment/option tools.
+- `/tools/portfolio`, `/tools/option-return`, `/tools/option-history`, `/tools/market-status`: investment and market tools.
 - `/tools/scheduled-records`: user record alerts.
 - `/tools/admin`: admin job dashboard.
 - `/tools/llm-chat`: admin LLM chat.

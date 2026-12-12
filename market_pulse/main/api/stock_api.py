@@ -2,14 +2,14 @@
 
 import json
 from datetime import date
-from typing import List, Optional
+from typing import Annotated, List, Optional
 
 from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel, Field
 
 from main.data_source.data_source import (
     get_current_minute_stock_price_json,
-    get_fear_greed_index_cnn,
+    get_fear_greed_index_reading_cnn,
     get_most_recent_trade_date_yf,
     get_stock_price_day_history_json,
     is_today_trade_day_yf,
@@ -64,6 +64,13 @@ class UpdateStockDataRequest(BaseModel):
 
 class MostRecentTradeDateResponse(BaseModel):
     trade_date: date
+
+
+class FearGreedIndexResponse(BaseModel):
+    value: str
+    file_updated: bool
+    trade_date: date
+    score: float
 
 
 @router.get("/option-symbols")
@@ -121,18 +128,21 @@ def stock_daily_history(payload: SymbolsRequest):
     return data
 
 
-@router.get("/fear-greed-index")
+@router.get("/fear-greed-index", response_model=FearGreedIndexResponse)
 def fear_greed_index(
     update_file: bool = Query(
         True, description="Append the latest value to the stored file."
-    )
+    ),
+    current: Annotated[bool, Query(description="Read CNN's latest observation from the headline index.")] = False,
 ):
-    result = get_fear_greed_index_cnn(update_file=update_file)
-    if result is None:
+    reading = get_fear_greed_index_reading_cnn(update_file=update_file, current=current)
+    if reading is None:
         raise HTTPException(
             status_code=502, detail="Unable to fetch Fear & Greed Index data."
         )
-    return {"value": result, "file_updated": update_file}
+    return FearGreedIndexResponse(
+        value=reading.value, file_updated=update_file, trade_date=reading.trade_date, score=reading.score
+    )
 
 
 @router.get("/today-is-trade-day")

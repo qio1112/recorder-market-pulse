@@ -1,7 +1,7 @@
 <template>
   <div class="chart-wrap">
     <v-chart v-if="option" :option="option" autoresize class="chart" />
-    <p v-else class="muted">Select options to show chart data.</p>
+    <p v-else class="muted">{{ emptyMessage }}</p>
   </div>
 </template>
 
@@ -38,6 +38,10 @@ export default defineComponent({
     height: {
       type: String,
       default: '320px'
+    },
+    emptyMessage: {
+      type: String,
+      default: 'Select options to show chart data.'
     }
   }
 })

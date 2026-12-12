@@ -69,6 +69,12 @@ Visible maintenance jobs are:
 - `QDRANT_CONSISTENCY_CHECK` for health/drift reporting;
 - `QDRANT_DATAFIX` for manual repair.
 
+## Fear & Greed in Stock Data Jobs
+
+The existing weekday stock schedules capture CNN's current Fear & Greed score at 10:05 ET (`OPEN`), 13:30 ET (`NOON`), and 16:30 ET (`CLOSE`). After the stock updates, the index step makes up to three attempts with a one-second delay and saves a reading only when CNN's market date matches the execution date in Eastern Time.
+
+The existing admin stock email includes the saved score and period or the index failure. The stock execution details retain the index outcome, and an index failure leaves the completed stock updates successful. The 16:30 capture replaces the standalone 21:00 Fear & Greed schedule.
+
 ## Market-News Job
 
 `MARKET_NEWS_SUMMARY_RECORD` is scheduled and tracked by Spring Boot, but all AI behavior belongs to Market Pulse:
