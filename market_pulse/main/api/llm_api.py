@@ -16,6 +16,7 @@ from main.llm.schemas import (
     ChatRequest,
     ChatResponse,
     LlmHealthResponse,
+    ProviderHealth,
     RecordLabelsOutput,
     RecordLabelsRequest,
 )
@@ -85,10 +86,22 @@ async def llm_health(
     service: Registry = Depends(get_workflow_service),
     auth: AuthContext = Depends(require_llm_auth),
 ):
+    probe = ProbeRequest(model=None if model == "all" else model)
     try:
-        return await service.run("health", ProbeRequest(model=None if model == "all" else model), auth)
+        return await service.run("health", probe, auth)
     except UnknownModel as exc:
         raise HTTPException(400, "Unknown model") from exc
+    except TimeoutError:
+        # A stalled event loop can reach the registry deadline before collection resumes.
+        logger.warning("LLM health check exceeded the service deadline")
+        providers = service.selection(probe) if probe.model else service.runtime.providers
+        return LlmHealthResponse(
+            available=False,
+            providers=[
+                ProviderHealth(provider=p.name, model=p.model, available=False, detail="TimeoutError")
+                for p in providers
+            ],
+        )
 
 
 @router.get("/models")

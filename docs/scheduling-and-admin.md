@@ -134,10 +134,12 @@ Costs are estimates from [OpenAI standard token pricing](https://developers.open
 Keep these concepts separate:
 
 - Market Pulse health checks FastAPI reachability.
-- LLM health calls Market Pulse `/llm/health` and reports provider availability/selection.
+- LLM health calls Market Pulse `/llm/health`. Execution details include the selected model and a `providers` list with availability, elapsed milliseconds and any failure reason for each probe. The job succeeds if at least one checked model responds correctly. When every probe fails, the job fails with the report intact.
 - The actual chat path additionally includes Spring request serialization, short-lived token issuance, Market Pulse validation and model execution. Only tool-using requests exercise their search dependencies.
 
-When chat UI fails while health is green, inspect the Spring `/api/llm/chat/stream` response and both service logs; do not assume the local model is the only possible failure point.
+Spring allows 5 seconds to connect and 60 seconds to read the [health report](market-pulse.md#runtime-and-providers). The built-in LLM health job has a 90-second runtime limit. Admin Tools polls for roughly 90 seconds and stops when the job finishes or the admin leaves the page.
+
+When chat UI fails while health is green, inspect the Spring `/api/llm/chat/stream` response and both service logs. A successful probe confirms connectivity for the selected model only.
 
 ## Record Alert Scheduler
 

@@ -15,6 +15,7 @@ import org.springframework.web.client.RestTemplate;
 
 import java.io.ByteArrayOutputStream;
 import java.nio.charset.StandardCharsets;
+import java.time.Duration;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
@@ -53,6 +54,28 @@ class LlmPreferenceTests {
         }
         assertThrows(InvalidRequestException.class, () -> service.save(Map.of(), ids));
         verify(repo, never()).saveAll(any());
+    }
+
+    @Test
+    void healthUsesDedicatedTimeoutsAndTheSelectedModel() {
+        var http = new RestTemplate();
+        var server = MockRestServiceServer.bindTo(http).build();
+        var builder = mock(RestTemplateBuilder.class, RETURNS_SELF);
+        when(builder.build()).thenReturn(http);
+        var auth = mock(MarketPulseAuthTokenService.class);
+        when(auth.issueSystemToken("llm")).thenReturn("signed");
+        when(repo.findById("health")).thenReturn(Optional.of(
+                new LlmPreference("health", new Route("local", "none"))));
+        var gateway = new MarketPulseApiService(null, builder, null, auth, service);
+        ReflectionTestUtils.setField(gateway, "marketPulseBaseUrl", "http://fixture");
+        server.expect(requestTo("http://fixture/llm/health?model=local"))
+                .andExpect(header("Authorization", "Bearer signed"))
+                .andRespond(withSuccess("{\"available\":true}", MediaType.APPLICATION_JSON));
+
+        assertEquals(true, gateway.getLlmHealth().get("available"));
+        verify(builder).setConnectTimeout(Duration.ofSeconds(5));
+        verify(builder).setReadTimeout(Duration.ofSeconds(60));
+        server.verify();
     }
 
     @Test

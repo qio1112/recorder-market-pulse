@@ -115,6 +115,7 @@ class ProviderHealth(ApiModel):
     model: str
     available: bool
     detail: str | None = None
+    latency_ms: int | None = None
 
 
 class LlmHealthResponse(ApiModel):

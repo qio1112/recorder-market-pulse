@@ -417,7 +417,9 @@ public class MarketPulseApiService {
 
     public Map<String, Object> getLlmHealth() {
         String url = marketPulseBaseUrl + "/llm/health?model={model}";
-        ResponseEntity<Map<String, Object>> response = restTemplate.exchange(
+        // Market Pulse checks local models serially within its 50-second deadline.
+        RestTemplate client = buildRestTemplateWithTimeouts(Duration.ofSeconds(5), Duration.ofSeconds(60));
+        ResponseEntity<Map<String, Object>> response = client.exchange(
                 url,
                 HttpMethod.GET,
                 buildAuthorizedJsonRequest(null, authTokenService.issueSystemToken("llm")),

@@ -70,7 +70,7 @@ public final class BuiltInJobDefinitions {
                         "{}", 120L, 0, 0L,
                         "Durable internal job for deleting one record from Qdrant."),
                 manual("llm-health-check", "LLM health check", JobType.LLM_HEALTH_CHECK,
-                        "{}", 60L, 0, 0L,
+                        "{}", 90L, 0, 0L,
                         "Manual LLM connectivity check. Scheduled behavior can be enabled later."),
                 cron("job-execution-cleanup", "Job execution cleanup", JobType.JOB_EXECUTION_CLEANUP,
                         "0 0 23 * * *", "{}", 120L, 0, 0L,

@@ -19,7 +19,7 @@ Market Pulse serves Recorder through the existing FastAPI process. The Python ru
 | Labels | 52 s | 700 | First 6,000 content characters, normalization and deduplication |
 | Chat draft | 450 s | 5,000 | 10,000 transcript characters with opening and latest exchanges preserved |
 | Stock news | 45 min per request | 3,000 per symbol | One paragraph and verified source per story |
-| Provider health | 9.6 s | 512 | Independent structured OK responses, no tool calls |
+| Provider health | 50 s | 512 | Collect results for up to 45 s. Each local probe gets 20 s and each cloud probe gets 25 s. |
 
 Use `Session.generate` for structured output. The default requests a strict JSON schema. For an incompatible local model set `LLM_STRUCTURED_MODE=prompt` or `LLM_FALLBACK_STRUCTURED_MODE=prompt` to include the schema in the instructions. Both modes validate the returned JSON and allow one correction by default. Health probes get a single attempt.
 

@@ -49,8 +49,12 @@ class DashboardStatusJobHandlerTests {
     @Test
     void llmHealthCheckReturnsProviderDetails() {
         MarketPulseApiService marketPulseApiService = mock(MarketPulseApiService.class);
+        var probes = List.of(
+                Map.of("provider", "lmstudio", "available", true, "latency_ms", 4500),
+                Map.of("provider", "openai", "available", false, "detail", "TimeoutError"));
         when(marketPulseApiService.getLlmHealth()).thenReturn(Map.of(
                 "available", true,
+                "providers", probes,
                 "selected_provider", "lmstudio",
                 "selected_model", "local-model"
         ));
@@ -59,14 +63,17 @@ class DashboardStatusJobHandlerTests {
 
         assertEquals(true, result.details().get("available"));
         assertEquals("lmstudio", result.details().get("selectedProvider"));
+        assertEquals(probes, result.details().get("providers"));
         assertEquals("LLM health check completed.", result.summary());
     }
 
     @Test
     void llmHealthCheckFailsWhenNoProviderIsAvailable() {
         MarketPulseApiService marketPulseApiService = mock(MarketPulseApiService.class);
+        var probes = List.of(Map.of("provider", "lmstudio", "available", false, "detail", "TimeoutError"));
         when(marketPulseApiService.getLlmHealth()).thenReturn(Map.of(
                 "available", false,
+                "providers", probes,
                 "selected_provider", "",
                 "selected_model", ""
         ));
@@ -77,6 +84,7 @@ class DashboardStatusJobHandlerTests {
         );
 
         assertEquals(false, exception.getDetails().get("available"));
+        assertEquals(probes, exception.getDetails().get("providers"));
         assertTrue(exception.getMessage().contains("no provider"));
     }
 

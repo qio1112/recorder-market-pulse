@@ -1,5 +1,6 @@
 """Exercise the actual ASGI routes, lifespan and aliases with synthetic dependencies."""
 
+import asyncio
 import base64
 from datetime import datetime, timedelta, timezone
 
@@ -212,6 +213,65 @@ def test_health_checks_only_selected_model(client, runtime):
     assert health["available"] and len(health["providers"]) == 1
     assert [c["model"] for c in runtime.client.calls] == ["secondary"]
     assert client.get("/llm/health?model=unknown", headers=headers()).status_code == 400
+
+
+def test_health_keeps_completed_probes_during_slow_cancellation(client, runtime):
+    service = client.app.state.llm.services["health"]
+    assert 2 * service.config.local_timeout < service.config.collection_timeout < service.config.deadline
+    assert service.config.cloud_timeout < service.config.collection_timeout
+    service.config = service.config.model_copy(update={"collection_timeout": 0.05, "deadline": 0.2})
+    runtime.providers = [p.model_copy(update={"resolve_local_model": True}) for p in runtime.providers]
+    calls = []
+
+    async def complete(provider, *args):
+        calls.append(provider.name)
+        if provider.name == "primary":
+            return Turn('{"reply":"OK"}')
+        try:
+            await asyncio.sleep(5)
+        finally:
+            await asyncio.sleep(0.3)
+
+    runtime.client.complete = complete
+    response = client.get("/llm/health?model=all", headers=headers())
+    assert response.status_code == 200
+    report = response.json()
+    assert calls == ["primary", "secondary"]
+    assert report["available"] and report["selected_provider"] == "primary"
+    assert [p["detail"] for p in report["providers"]] == [None, "TimeoutError"]
+    assert all(p["latency_ms"] >= 0 for p in report["providers"])
+
+
+def test_local_probe_timeout_allows_the_backup_to_run(client, runtime):
+    service = client.app.state.llm.services["health"]
+    service.config = service.config.model_copy(update={"local_timeout": 0.03})
+    runtime.providers = [p.model_copy(update={"resolve_local_model": True}) for p in runtime.providers]
+
+    async def complete(provider, *args):
+        if provider.name == "primary":
+            await asyncio.sleep(5)
+        return Turn('{"reply":"OK"}')
+
+    runtime.client.complete = complete
+    report = client.get("/llm/health?model=all", headers=headers()).json()
+    assert report["available"] and report["selected_provider"] == "secondary"
+    assert [p["detail"] for p in report["providers"]] == ["TimeoutError", None]
+
+
+@pytest.mark.parametrize("limit", ["cloud_timeout", "deadline"])
+def test_health_all_timeouts_return_structured_failure(client, runtime, limit):
+    service = client.app.state.llm.services["health"]
+    service.config = service.config.model_copy(update={limit: 0.03})
+
+    async def complete(*args):
+        await asyncio.sleep(5)
+
+    runtime.client.complete = complete
+    response = client.get("/llm/health?model=all", headers=headers())
+    assert response.status_code == 200
+    report = response.json()
+    assert not report["available"] and report["selected_provider"] is None
+    assert [p["detail"] for p in report["providers"]] == ["TimeoutError", "TimeoutError"]
 
 
 def test_metadata_routes_do_not_load_encoder(client, monkeypatch):

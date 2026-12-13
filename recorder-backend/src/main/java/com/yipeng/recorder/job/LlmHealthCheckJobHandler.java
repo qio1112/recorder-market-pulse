@@ -4,6 +4,7 @@ import com.yipeng.recorder.service.MarketPulseApiService;
 import org.springframework.stereotype.Component;
 
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 
@@ -32,6 +33,7 @@ public class LlmHealthCheckJobHandler implements JobHandler {
         details.put("available", available);
         details.put("selectedProvider", Objects.toString(response.get("selected_provider"), ""));
         details.put("selectedModel", Objects.toString(response.get("selected_model"), ""));
+        details.put("providers", response.getOrDefault("providers", List.of()));
         if (!available) {
             throw new JobCheckException("LLM health check failed: no provider is available.", details);
         }

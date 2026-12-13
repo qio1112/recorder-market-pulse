@@ -530,6 +530,7 @@ export default {
       optimisticStatusByJobType: {},
       triggeringByJobType: {},
       isRunningStatusChecks: false,
+      stopPolling: false,
       jobTypes: [
         'MARKET_PULSE_HEALTH_CHECK',
         'LLM_HEALTH_CHECK',
@@ -601,8 +602,12 @@ export default {
       await this.pollExecution(Number(execution), jobType);
     }
   },
+  beforeUnmount() {
+    this.stopPolling = true;
+  },
   methods: {
     async loadDashboard() {
+      if (this.stopPolling) return;
       this.isLoading = true;
       this.message = '';
       try {
@@ -699,8 +704,11 @@ export default {
       await this.loadDashboard();
     },
     async pollExecution(id, jobType) {
-      for (let attempt = 0; attempt < 10; attempt += 1) {
-        await new Promise((resolve) => setTimeout(resolve, 1500));
+      // Allow up to 90 seconds for LLM health, polling less often during model loading.
+      const attempts = jobType === 'LLM_HEALTH_CHECK' ? 35 : 10;
+      for (let attempt = 0; attempt < attempts; attempt += 1) {
+        await new Promise((resolve) => setTimeout(resolve, attempt < 10 ? 1500 : 3000));
+        if (this.stopPolling) return;
         await this.loadDashboard();
         const execution = (this.historyByJobType[jobType] || []).find((item) => item.id === id);
         if (execution && !['QUEUED', 'RUNNING', 'RETRYING'].includes(execution.status)) {
