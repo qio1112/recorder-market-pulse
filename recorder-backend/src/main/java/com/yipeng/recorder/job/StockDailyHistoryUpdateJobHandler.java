@@ -23,7 +23,7 @@ public class StockDailyHistoryUpdateJobHandler implements JobHandler {
     @Override
     public JobResult run(JobContext context) {
         String timeName = getStringParam(context, "timeName", "manual");
-        CronService.StockJobResult result = cronService.updateStockDailyHistory(timeName);
+        CronService.StockJobResult result = cronService.updateStockDailyHistory(timeName, context.symbols("stock"));
         cronService.sendStockJobEmail(timeName, java.util.List.of(result));
         Map<String, Object> details = new LinkedHashMap<>();
         details.put("timeName", timeName);

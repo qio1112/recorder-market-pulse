@@ -1,22 +1,26 @@
-"""Reusable LangChain model construction and ordered provider failover."""
+"""Provider settings and failover classification."""
 
 from __future__ import annotations
 
 import os
-from typing import Awaitable, Callable, TypeVar
+from typing import Literal
 from urllib.parse import urlparse, urlunparse
 
 import httpx
 import yaml
-from langchain_openai import ChatOpenAI
-from openai import APIConnectionError, APITimeoutError, InternalServerError, RateLimitError
+from openai import (
+    APIConnectionError,
+    APITimeoutError,
+    InternalServerError,
+    RateLimitError,
+)
 from pydantic import BaseModel, ConfigDict, Field
 
 from main.utils.path_utils import get_resources_path
 
-
+# Standard USD per million uncached input, cached input and output tokens.
+OPENAI_RATES = {"gpt-6-luna": (0.10, 0.01, 0.50), "gpt-6.2-sol": (2.0, 0.10, 10.0)}
 OPENAI_PLACEHOLDER_KEYS = {"", "replace-me", "replace-with-openai-api-key", "placeholder"}
-T = TypeVar("T")
 
 
 class NoLlmProviderAvailable(RuntimeError):
@@ -32,19 +36,13 @@ class ProviderConfig(BaseModel):
     api_key: str
     timeout_seconds: float = Field(gt=0)
     temperature: float
+    key: str = ""
     resolve_local_model: bool = False
+    structured_mode: Literal["json_schema", "prompt"] = "json_schema"
 
     @property
     def enabled(self) -> bool:
         return self.name != "openai" or self.api_key.strip().lower() not in OPENAI_PLACEHOLDER_KEYS
-
-
-class ProviderResult(BaseModel):
-    model_config = ConfigDict(frozen=True, arbitrary_types_allowed=True)
-
-    value: object
-    provider: str
-    model: str
 
 
 def _float_env(name: str, default: float) -> float:
@@ -90,28 +88,34 @@ def load_provider_configs() -> list[ProviderConfig]:
     ) or "lm-studio"
     return [
         ProviderConfig(
+            key="local",
             name=os.getenv("LLM_PROVIDER", str(primary.get("provider", "lmstudio"))),
+            structured_mode=os.getenv("LLM_STRUCTURED_MODE", "json_schema"),
             model=os.getenv("LLM_MODEL", str(primary.get("model", "local-model"))),
             base_url=_docker_host_safe_base_url(
                 os.getenv("LLM_BASE_URL", str(primary.get("base_url", "http://localhost:1234/v1")))
             ),
             api_key=primary_api_key,
-            timeout_seconds=_float_env(
-                "LLM_TIMEOUT_SECONDS", float(primary.get("timeout_seconds", 60))
-            ),
+            timeout_seconds=_float_env("LLM_TIMEOUT_SECONDS", float(primary.get("timeout_seconds", 60))),
             temperature=_float_env("LLM_TEMPERATURE", float(primary.get("temperature", 0.2))),
             resolve_local_model=True,
         ),
+        *[
+            ProviderConfig(
+                key=model,
+                name="openai",
+                model=model,
+                base_url=os.getenv("OPENAI_LLM_BASE_URL", "https://api.openai.com/v1"),
+                api_key=os.getenv("OPENAI_API_KEY", "replace-with-openai-api-key"),
+                timeout_seconds=_float_env("OPENAI_LLM_TIMEOUT_SECONDS", 120),
+                temperature=0.2,
+            )
+            for model in OPENAI_RATES
+        ],
         ProviderConfig(
-            name="openai",
-            model=os.getenv("OPENAI_LLM_MODEL", "gpt-5.4-mini"),
-            base_url=os.getenv("OPENAI_LLM_BASE_URL", "https://api.openai.com/v1"),
-            api_key=os.getenv("OPENAI_API_KEY", "replace-with-openai-api-key"),
-            timeout_seconds=_float_env("OPENAI_LLM_TIMEOUT_SECONDS", 120),
-            temperature=_float_env("OPENAI_LLM_TEMPERATURE", 0.2),
-        ),
-        ProviderConfig(
+            key="localBackup",
             name=os.getenv("LLM_FALLBACK_PROVIDER", "lmstudio-fallback"),
+            structured_mode=os.getenv("LLM_FALLBACK_STRUCTURED_MODE", "json_schema"),
             model=os.getenv("LLM_FALLBACK_MODEL", "local-model"),
             base_url=_docker_host_safe_base_url(
                 os.getenv("LLM_FALLBACK_BASE_URL", "http://localhost:1234/v1")
@@ -124,7 +128,7 @@ def load_provider_configs() -> list[ProviderConfig]:
     ]
 
 
-async def _resolved_model(config: ProviderConfig) -> str:
+async def resolve_model(config: ProviderConfig) -> str:
     if not config.resolve_local_model or config.model != "local-model":
         return config.model
     headers = {"Authorization": f"Bearer {config.api_key}"} if config.api_key else {}
@@ -137,20 +141,6 @@ async def _resolved_model(config: ProviderConfig) -> str:
     return str(models[0]["id"])
 
 
-async def create_chat_model(config: ProviderConfig, *, max_tokens: int) -> tuple[ChatOpenAI, str]:
-    model_name = await _resolved_model(config)
-    model = ChatOpenAI(
-        model=model_name,
-        base_url=config.base_url,
-        api_key=config.api_key,
-        timeout=config.timeout_seconds,
-        temperature=config.temperature,
-        max_tokens=max_tokens,
-        max_retries=0,
-    )
-    return model, model_name
-
-
 def is_provider_unavailable(exc: Exception) -> bool:
     if isinstance(exc, NoLlmProviderAvailable):
         return True
@@ -160,32 +150,6 @@ def is_provider_unavailable(exc: Exception) -> bool:
         return True
     response = getattr(exc, "response", None)
     status_code = getattr(exc, "status_code", None) or getattr(response, "status_code", None)
+    if status_code == 404 or getattr(exc, "code", None) == "model_not_found":
+        return True
     return status_code == 429 or isinstance(status_code, int) and status_code >= 500
-
-
-class ProviderRunner:
-    """Runs one async operation through the configured provider order."""
-
-    def __init__(self, providers: list[ProviderConfig] | None = None):
-        self.providers = providers or load_provider_configs()
-
-    async def run(
-        self,
-        operation: Callable[[ProviderConfig, ChatOpenAI, str], Awaitable[T]],
-        *,
-        max_tokens: int,
-    ) -> ProviderResult:
-        failures: list[str] = []
-        for provider in self.providers:
-            if not provider.enabled:
-                failures.append(f"{provider.name}: disabled")
-                continue
-            try:
-                model, model_name = await create_chat_model(provider, max_tokens=max_tokens)
-                value = await operation(provider, model, model_name)
-                return ProviderResult(value=value, provider=provider.name, model=model_name)
-            except Exception as exc:
-                if not is_provider_unavailable(exc):
-                    raise
-                failures.append(f"{provider.name}: unavailable")
-        raise NoLlmProviderAvailable("No LLM provider is available (" + ", ".join(failures) + ")")

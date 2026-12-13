@@ -8,6 +8,8 @@ public final class BuiltInJobDefinitions {
 
     public static final String DEFAULT_TIMEZONE = "America/New_York";
 
+    public static final long MARKET_NEWS_RUNTIME_SECONDS = 90 * 60L;
+
     private BuiltInJobDefinitions() {
     }
 
@@ -26,7 +28,7 @@ public final class BuiltInJobDefinitions {
                         "0 0 21 * * MON-FRI", "{\"timeName\":\"21:00\"}", 600L, 1, 300L,
                         "Runs stock/option update plus backend daily-history refresh at 21:00 on weekdays."),
                 cron("market-news-summary-weekday-2130", "Market news summary 21:30", JobType.MARKET_NEWS_SUMMARY_RECORD,
-                        "0 30 21 * * MON-FRI", "{\"timeName\":\"21:30\"}", 900L, 1, 300L,
+                        "0 30 21 * * MON-FRI", "{\"timeName\":\"21:30\"}", MARKET_NEWS_RUNTIME_SECONDS, 1, 300L,
                         "Creates public market-news summary records on weekdays."),
                 cron("server-status-0800", "Status update 08:00", JobType.SERVER_STATUS_EMAIL,
                         "0 0 8 * * *", "{\"timeName\":\"08:00\"}", 120L, 0, 0L,

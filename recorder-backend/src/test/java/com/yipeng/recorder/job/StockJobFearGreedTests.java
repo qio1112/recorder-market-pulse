@@ -58,7 +58,7 @@ class StockJobFearGreedTests {
         when(fearGreed.run(context)).thenReturn(new CronService.StockJobResult(
                 "Fear & Greed Index", "Updated " + period + " reading to 24.89.", reading));
         doReturn(new CronService.StockJobResult("Update stock option data", "Option prices updated."))
-                .when(cron).updateStockOptionDataJob(time);
+                .when(cron).updateStockOptionDataJob(time, null);
 
         JobResult result = new StockOptionDataUpdateJobHandler(cron, fearGreed).run(context);
 
@@ -80,9 +80,9 @@ class StockJobFearGreedTests {
         when(fearGreed.run(context)).thenReturn(new CronService.StockJobResult(
                 "Fear & Greed Index", indexDetail, reading));
         doReturn(new CronService.StockJobResult("Update stock option data", "Option prices updated."))
-                .when(cron).updateStockOptionDataJob("16:30");
+                .when(cron).updateStockOptionDataJob("16:30", null);
         doReturn(new CronService.StockJobResult("Update stock daily history", "Daily history updated."))
-                .when(cron).updateStockDailyHistory("16:30");
+                .when(cron).updateStockDailyHistory("16:30", null);
 
         JobResult result = new StockAfterCloseRefreshJobHandler(cron, fearGreed).run(context);
 

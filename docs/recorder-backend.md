@@ -53,12 +53,19 @@ Browser semantic search and related-record lookup still pass through Spring Boot
 
 ## LLM Endpoints
 
-Base path: `/api/llm`.
+All routes under `/api/llm` require an admin.
+
+- `GET /models` returns the Market Pulse catalog with availability and safe display metadata.
+- `GET /settings` reads shared `llm_preference` rows in MySQL. Missing rows use the initial defaults. `PUT /settings` validates the complete service map against catalog IDs before writing in one transaction. Health checks can target `all` or one model with fallback disabled.
+- `GET /usage?period=month` forwards the report request. Accepted periods are `1`, `7`, `30` and `month`.
+- `POST /chat/stream` forwards the selected `model` and messages. The gateway flushes newline-delimited JSON as bytes arrive, with a 10-second connect timeout and a 240-second read timeout. Disable proxy buffering along this path.
+
+Spring attaches the saved route to label, chat draft and news requests. `CronService` captures the route once for the news run so groups and their retries agree. See [admin settings](scheduling-and-admin.md#llm-model-settings-and-cost).
 
 ### `POST /chat`
 
 - Admin-only.
-- Accepts messages and compatibility fields `chatMode`/`includeRelatedRecords`.
+- Accepts messages, an optional `model` ID and compatibility fields `chatMode`/`includeRelatedRecords`.
 - Calls Market Pulse `/llm/chat` through `MarketPulseApiService`.
 - Returns `reply`, `toolUsages`, `provider`, and `model` unchanged.
 - Missing `includeRelatedRecords` defaults to primitive `false`; do not serialize it as `null` because the Pydantic contract is non-nullable.
@@ -69,6 +76,7 @@ The backend does not decide whether Qdrant or web search is needed.
 
 - Admin-only.
 - Passes title, content, and label limit to Market Pulse `/llm/record-labels`.
+- Allows 10 seconds to connect and 270 seconds to read the response. Market Pulse has 250 seconds for generation, fallback and correction.
 - Returns Market Pulse's normalized structured labels.
 - No Java prompt, output parser, or backup label generator exists.
 
@@ -87,11 +95,13 @@ The backend does not decide whether Qdrant or web search is needed.
 - protected Qdrant operations;
 - chat, labels, chat-record drafts, LLM health, and stock-news summaries.
 
-`MarketPulseAuthTokenService` creates short-lived HS256 tokens. User calls preserve user id/username/admin claims; scheduled system calls use the `system` identity. Calls use only the needed `llm` or `qdrant` scope.
+`MarketPulseAuthTokenService` creates short-lived HS256 tokens. User calls preserve user id/username/admin claims; scheduled system calls use the `system` identity. Calls use only the needed `llm`, `qdrant` or `symbols` scope.
 
 Keep this gateway mechanical. LLM-specific retries, provider fallbacks, prompts, cleanup, tool selection, and structured-output recovery belong in Market Pulse.
 
 ## Admin Jobs
+
+`GET /api/admin-tools/jobs/configs/{id}/symbols` reads the lists for the configured job. `POST /api/admin-tools/jobs/configs/{id}/symbols/run` reserves a manual execution, sends the versioned edits to Market Pulse and starts the worker after commit. A conflict rolls back the queued execution and passes the difference summary to the browser. The filesystem and database are separate stores. If the database commit fails after the file save, check the latest lists and execution history before retrying.
 
 The DB-backed job framework consists of:
 
@@ -118,17 +128,11 @@ See [Scheduling and Admin Operations](./scheduling-and-admin.md) for lifecycle d
 
 ## Market-News Record Creation
 
-The scheduled handler calls Market Pulse `/news/stock-summary` with a system `llm` token. Market Pulse owns search, prompts, agents, concurrency, and structured summaries.
+`MarketNewsSummaryRecordJobHandler` and the manual creation path use `CronService`. Spring takes the manual selection or fetches the default list from Market Pulse `GET /news/symbols`, sorts and partitions the symbols in threes, and calls `POST /news/stock-summary` concurrently for the groups. Both endpoints require a system `llm` token. The separate aggregate news endpoint still accepts the default list.
 
-Spring Boot owns only application persistence behavior:
+The coordinator takes completed responses in arrival order and checks each group against its assignment. It writes one public record per group through `RecordService`, then requests its Qdrant upsert. The record contains each symbol followed by alternating `articles[].news_summary` paragraphs and original URL lines. A symbol without stories uses its summary notice.
 
-- group returned symbol summaries into records;
-- create titles/content/labels and make records public;
-- save through normal record services;
-- queue durable Qdrant upserts;
-- record job success/failure and logs.
-
-No news prompt or model token budget belongs in Java.
+On partial failure, `JobExecutionService` carries the plan and saved IDs into the automatic retry. See [Market-news job limits](scheduling-and-admin.md#market-news-job) for timeouts and concurrency.
 
 ## User Alert Scheduler
 
@@ -152,7 +156,7 @@ Important groups include:
 - application timezone;
 - job scheduler polling, timeout, retry, and retention values.
 
-Model names, API keys, LLM base URLs, prompts, output limits, SearXNG, and MCP settings do not belong in Spring application configuration.
+The catalog, API keys, LLM base URLs, prompts, output limits, SearXNG, and MCP settings do not belong in Spring application configuration.
 
 ## Where to Change Things
 

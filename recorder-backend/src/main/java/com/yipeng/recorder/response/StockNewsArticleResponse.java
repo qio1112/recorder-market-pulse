@@ -10,6 +10,16 @@ public class StockNewsArticleResponse {
     @JsonProperty("publish_time")
     private Object publishTime;
     private String summary;
+    @JsonProperty("news_summary")
+    private String newsSummary;
+
+    public String getNewsSummary() {
+        return newsSummary;
+    }
+
+    public void setNewsSummary(String newsSummary) {
+        this.newsSummary = newsSummary;
+    }
 
     public String getTitle() {
         return title;

@@ -3,6 +3,7 @@ package com.yipeng.recorder.controller;
 import com.yipeng.recorder.exception.ForbiddenException;
 import com.yipeng.recorder.model.User;
 import com.yipeng.recorder.request.job.CreateScheduledJobConfigRequest;
+import com.yipeng.recorder.request.job.JobSymbolEdit;
 import com.yipeng.recorder.request.job.UpdateScheduledJobConfigRequest;
 import com.yipeng.recorder.response.job.JobExecutionResponse;
 import com.yipeng.recorder.response.job.ScheduledJobConfigResponse;
@@ -11,9 +12,11 @@ import com.yipeng.recorder.service.CronService;
 import com.yipeng.recorder.service.UserService;
 import org.springframework.data.domain.Page;
 import org.springframework.data.domain.PageRequest;
+import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
-import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.DeleteMapping;
+import org.springframework.web.bind.annotation.ExceptionHandler;
+import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.PutMapping;
@@ -21,6 +24,7 @@ import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
+import org.springframework.web.client.HttpClientErrorException;
 
 import java.util.List;
 import java.util.Map;
@@ -91,6 +95,24 @@ public class AdminToolsController {
         requireAdmin();
         adminJobService.deleteConfig(id);
         return ResponseEntity.ok(Map.of("status", "deleted"));
+    }
+
+    @GetMapping("/jobs/configs/{id}/symbols")
+    public ResponseEntity<Map<String, Object>> getJobSymbols(@PathVariable("id") Long id) {
+        return ResponseEntity.ok(adminJobService.getJobSymbols(id, requireAdmin()));
+    }
+
+    @PostMapping("/jobs/configs/{id}/symbols/run")
+    public ResponseEntity<JobExecutionResponse> saveAndRun(@PathVariable("id") Long id,
+                                                           @RequestBody Map<String, JobSymbolEdit> edits) {
+        JobExecutionResponse result = JobExecutionResponse.from(adminJobService.saveAndRun(id, requireAdmin(), edits));
+        return ResponseEntity.accepted().body(result);
+    }
+
+    @ExceptionHandler(HttpClientErrorException.class)
+    public ResponseEntity<String> symbolServiceError(HttpClientErrorException error) {
+        return ResponseEntity.status(error.getStatusCode()).contentType(MediaType.APPLICATION_JSON)
+                .body(error.getResponseBodyAsString());
     }
 
     @PostMapping("/jobs/configs/{id}/trigger")

@@ -35,40 +35,39 @@ The frontend must never call Market Pulse port 8000 or internal Compose service 
 - `/tools/portfolio`, `/tools/option-return`, `/tools/option-history`, `/tools/market-status`: investment and market tools.
 - `/tools/scheduled-records`: user record alerts.
 - `/tools/admin`: admin job dashboard.
-- `/tools/llm-chat`: admin LLM chat.
+- `/tools/llm-chat` opens admin LLM chat.
+- `/tools/admin/llm-usage` opens the admin usage and estimated cost report.
 - `/account`, `/login`, password-reset routes: account/auth flows.
 
 ## Records
 
 `src/api/RecordService.js` owns record list/detail/create/edit/delete, related records, semantic text search, files, and alert schedules. Record forms use multipart requests for the JSON DTO plus file/image parts.
 
+`RecordDetail.vue` and `AdminLlmChatPage.vue` share `FormattedText.vue`. It uses `markdown-it` through `src/utils/formattedText.js` to render headings, emphasis, lists, blockquotes, horizontal rules, inline and fenced code, Markdown links and pipe tables. Wide tables and code blocks scroll independently on narrow screens. Record content uses the page's vertical scroll.
+
+The renderer disables raw HTML and renders image descriptions without fetching images. HTTP and HTTPS links open in a new tab with `noopener noreferrer`. Standalone news URLs keep their original line and punctuation. The stored text and the Markdown copied from a reply stay unchanged.
+
 Record components should treat Qdrant indexing as eventually consistent. Save/delete succeeds after Spring persistence and durable job creation; the frontend does not wait for vector maintenance.
 
 ## LLM Chat
 
-`AdminLlmChatPage.vue` and `src/api/LlmService.js` implement the UI contract:
+`AdminLlmChatPage.vue` loads `/api/llm/models` without generating a reply. New chats prefer an available local model. An existing conversation remembers the last selection with its messages. If that local model disappears and no local model is available, choose a cloud model explicitly before sending history.
 
-- admin-only route;
-- messages are reduced to `{ role, content }` before sending to `/api/llm/chat`;
-- a minimal UI system message is kept with the conversation, while Market Pulse owns the authoritative dated workflow prompt;
-- no “use record agent” checkbox or caller-selected chat mode;
-- Market Pulse decides whether private Qdrant search, public web search, both, or neither is appropriate;
-- optional tool-usage text can be shown with the “Show tool info” preference;
-- each assistant response stores and displays the returned model name, with provider available as metadata;
-- an assistant-style animated “Thinking” row is displayed while waiting; the Send button remains a normal disabled Send control;
-- visible chat messages, timestamps, tool usages, provider, and model are stored in `localStorage`;
-- transient model failures retain chat history, while invalid authentication clears it;
-- “Add Chat As Record” submits visible non-system messages to the asynchronous backend workflow.
+`src/api/LlmService.js` sends the model ID and messages reduced to `{role, content}` with an authenticated streaming POST. `src/utils/llmStream.js` decodes UTF-8 across chunk boundaries. The UI batches streamed text for Markdown previews every 80 milliseconds and displays tool activity. Links stay inactive until the validated reply replaces the preview. Show tool info reveals the final tool descriptions.
 
-The page currently performs its connection check by sending a minimal chat request. `/api/llm/chat` is therefore the end-to-end health of the actual chat path, not merely FastAPI process health.
+Enter sends and Shift+Enter inserts a newline. Scrolling up pauses automatic scrolling. Stop cancels the browser request. Retry reuses the last unanswered message and Regenerate replaces the last answer only after success. Copy uses the browser clipboard. History retains completed replies, timestamps and model metadata locally. Authentication errors clear it.
+
+Add Chat As Record sends visible non-system messages to the asynchronous draft workflow. That workflow uses its own admin model and fallback preferences.
 
 When extending the response contract, update both `normalizeStoredMessage` and `createChatMessage` so old local-storage entries remain safe.
 
 ## Record Label Generation
 
-`RecordEditForm.vue` calls `generateRecordLabels` through `LlmService.js`. The UI sends title/content/limit and merges returned labels. Label prompts, normalization, and fallbacks are entirely owned by Market Pulse.
+`RecordEditForm.vue` shows the action to admins without generating a connection probe. It calls `generateRecordLabels` through `LlmService.js`. The UI sends title/content/limit and merges returned labels. The browser waits up to five minutes so Spring can complete its 10-second connection and 270-second read timeouts. Market Pulse owns label prompts, normalization and fallback.
 
 ## Admin Tools
+
+`LlmSettings.vue` appears before Other Jobs. It loads the model catalog and saved preferences, then saves all rows together. The Usage and cost link opens `LlmUsagePage.vue`. See [admin controls](scheduling-and-admin.md#llm-model-settings-and-cost) for routing and reporting behavior.
 
 `AdminToolsPage.vue` uses `AdminToolsService.js` to display:
 
@@ -77,6 +76,8 @@ When extending the response contract, update both `normalizeStoredMessage` and `
 - scheduled data updates and market-news record creation;
 - manually triggered maintenance jobs;
 - execution details and failure results.
+
+Data update buttons open `AdminJobSymbolsPage.vue` at `/tools/admin/jobs/:id/symbols`. The page keeps the saved list separate from the run selection and returns to the execution history after a successful submission. A conflict leaves the draft visible until the admin reloads. See [manual data updates](scheduling-and-admin.md#manual-data-updates).
 
 The page must use the execution status supplied by the backend. A successfully executed check can still be `FAILED` when its details report stale/missing data; the frontend should not reinterpret that as success.
 

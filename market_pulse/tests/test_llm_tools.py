@@ -1,7 +1,8 @@
 import asyncio
 from datetime import datetime, timedelta, timezone
 
-from main.llm.tools import QdrantRecordSearch, create_qdrant_search_tool
+from main.llm.qdrant_embeddings import QdrantResources
+from main.llm.tools.record_search import QdrantRecordSearch, create_qdrant_search_tool
 
 
 def test_qdrant_search_uses_only_authenticated_user_identity(monkeypatch):
@@ -9,21 +10,23 @@ def test_qdrant_search_uses_only_authenticated_user_identity(monkeypatch):
 
     def fake_search(**kwargs):
         captured.update(kwargs)
-        return [{
-            "record_id": "48",
-            "title": "AAPL plan",
-            "created_at": datetime.now(timezone.utc).isoformat(),
-            "modified_at": datetime.now(timezone.utc).isoformat(),
-            "score": 0.81,
-            "chunk_text": "Hold through earnings.",
-        }]
+        return [
+            {
+                "record_id": "48",
+                "title": "AAPL plan",
+                "created_at": datetime.now(timezone.utc).isoformat(),
+                "modified_at": datetime.now(timezone.utc).isoformat(),
+                "score": 0.81,
+                "chunk_text": "Hold through earnings.",
+            }
+        ]
 
     monkeypatch.setattr(
-        "main.llm.tools.qe.search_record_ids_by_similarity",
+        "main.llm.tools.record_search.qe.search_record_ids_by_similarity",
         fake_search,
     )
 
-    result = QdrantRecordSearch(object(), object()).search(
+    result = QdrantRecordSearch(QdrantResources(object(), object())).search(
         user_id="authenticated-user",
         queries=["AAPL"],
         limit=5,
@@ -37,20 +40,22 @@ def test_qdrant_search_filters_old_low_score_records_unless_history_requested(mo
     old_date = (datetime.now(timezone.utc) - timedelta(days=200)).isoformat()
 
     def fake_search(**kwargs):
-        return [{
-            "record_id": "7",
-            "title": "Old plan",
-            "created_at": old_date,
-            "modified_at": old_date,
-            "score": 0.6,
-            "chunk_text": "Historical decision.",
-        }]
+        return [
+            {
+                "record_id": "7",
+                "title": "Old plan",
+                "created_at": old_date,
+                "modified_at": old_date,
+                "score": 0.6,
+                "chunk_text": "Historical decision.",
+            }
+        ]
 
     monkeypatch.setattr(
-        "main.llm.tools.qe.search_record_ids_by_similarity",
+        "main.llm.tools.record_search.qe.search_record_ids_by_similarity",
         fake_search,
     )
-    search = QdrantRecordSearch(object(), object())
+    search = QdrantRecordSearch(QdrantResources(object(), object()))
 
     current = search.search(user_id="42", queries=["plan"], limit=5)
     historical = search.search(user_id="42", queries=["historical plan"], limit=5)
@@ -59,18 +64,41 @@ def test_qdrant_search_filters_old_low_score_records_unless_history_requested(mo
     assert historical["records"][0]["possibly_outdated"] is True
 
 
-def test_qdrant_tool_allows_only_one_search_call():
-    class FakeSearch:
-        def search(self, **kwargs):
-            return {"queries": kwargs["queries"], "records": []}
+def test_real_qdrant_adapter_filters_and_bounds_per_request():
+    import numpy as np
+    from qdrant_client import QdrantClient
 
-    async def invoke_twice():
-        tool = create_qdrant_search_tool(user_id="42", search=FakeSearch())
-        first = await tool.ainvoke({"queries": ["AAPL"], "limit": 5})
-        second = await tool.ainvoke({"queries": ["MSFT"], "limit": 5})
-        return first, second
+    from main.llm import qdrant_embeddings as qe
+    from main.llm.schemas import SearchRecordsInput
 
-    first, second = asyncio.run(invoke_twice())
+    class Embedding:
+        def encode(self, *args, **kwargs):
+            return np.array([1.0, 0.0])
 
-    assert first["queries"] == ["AAPL"]
-    assert second == {"error": "search_records may be called only once per request"}
+        def get_sentence_embedding_dimension(self):
+            return 2
+
+    db, model = QdrantClient(":memory:"), Embedding()
+    try:
+        for rid, owner, public in [("1", "a", False), ("2", "b", True), ("3", "b", False)]:
+            qe.upsert_vectors_by_record_id(
+                qdrant=db,
+                embed_model=model,
+                record_id=rid,
+                owner_user_id=owner,
+                is_public=public,
+                text="text" * 500,
+            )
+        search = QdrantRecordSearch(QdrantResources(db, model))
+
+        async def run(user):
+            tool = create_qdrant_search_tool(user_id=user, search=search)
+            result = await tool.execute(SearchRecordsInput(queries=["Apple", "Apple"]))
+            assert tool.limit == 1 and result.queries == ["Apple"]
+            assert all(len(record.text) <= 850 for record in result.records)
+            return {record.record_id for record in result.records}
+
+        assert asyncio.run(run("a")) == {"1", "2"}
+        assert asyncio.run(run("b")) == {"2", "3"}
+    finally:
+        db.close()

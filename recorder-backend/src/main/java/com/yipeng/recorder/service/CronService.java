@@ -1,9 +1,14 @@
 package com.yipeng.recorder.service;
 
+import com.yipeng.recorder.job.BuiltInJobDefinitions;
+import com.yipeng.recorder.job.JobCheckException;
+import com.yipeng.recorder.model.LlmPreference.Route;
 import com.yipeng.recorder.model.Record;
 import com.yipeng.recorder.model.StockDailyHistory;
 import com.yipeng.recorder.model.User;
+import com.yipeng.recorder.request.MarketPulseUpdateStockDataRequest;
 import com.yipeng.recorder.response.OptionParquetCombineResponse;
+import com.yipeng.recorder.response.StockNewsArticleResponse;
 import com.yipeng.recorder.response.StockNewsSummaryResponse;
 import com.yipeng.recorder.response.StockNewsSymbolSummaryResponse;
 import com.yipeng.recorder.utils.DateTimeUtils;
@@ -17,13 +22,24 @@ import org.springframework.beans.factory.annotation.Value;
 import org.springframework.scheduling.annotation.Async;
 import org.springframework.stereotype.Service;
 
+import java.time.Duration;
+import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
-import java.util.Collections;
+import java.util.Comparator;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
-import java.time.format.DateTimeFormatter;
+import java.util.Objects;
+import java.util.Set;
+import java.util.TreeSet;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorCompletionService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
 
 @Service
@@ -31,6 +47,9 @@ public class CronService {
 
     private static final Logger logger = LoggerFactory.getLogger(CronService.class);
     private static final int MARKET_NEWS_SUMMARY_SYMBOLS_PER_RECORD = 3;
+
+    @Value("${jobs.market-news.parallel-groups:3}")
+    private int parallelGroups = 3;
 
     @Value("${admin.email}")
     private String adminEmail;
@@ -63,10 +82,13 @@ public class CronService {
         this.qdrantEmbeddingService = qdrantEmbeddingService;
     }
 
-    public StockJobResult updateStockDailyHistory(String timeName) {
+    public StockJobResult updateStockDailyHistory(String timeName, List<String> symbols) {
+        if (symbols != null && symbols.isEmpty()) {
+            return new StockJobResult("Update stock daily history", "Skipped. No stocks selected.");
+        }
         String today = dateTimeUtils.getCurrentDateString();
         String fullTimeName = today + " " + timeName;
-        Map<String, List<StockDailyHistory>> stockDailyHistory = this.marketPulseApiService.getStockDailyHistory(null); // use default tracked symbols
+        Map<String, List<StockDailyHistory>> stockDailyHistory = this.marketPulseApiService.getStockDailyHistory(symbols);
         StockDailyHistoryService.StockDailyHistoryUpdateResult updateResult =
                 this.stockDailyHistoryService.updateStockDailyHistoryDatabase(stockDailyHistory);
         String detail = formatStockDailyHistoryUpdateSummary(updateResult);
@@ -112,10 +134,15 @@ public class CronService {
     }
 
 
-    public StockJobResult updateStockOptionDataJob(String timeName) {
+    public StockJobResult updateStockOptionDataJob(String timeName, List<String> symbols) {
+        if (symbols != null && symbols.isEmpty()) {
+            return new StockJobResult("Update stock option data", "Skipped. No options selected.");
+        }
         String today = dateTimeUtils.getCurrentDateString();
         String fullTimeName = today + " " + timeName;
-        String response = this.marketPulseApiService.runUpdateStockOptionDataApi(null);
+        var request = new MarketPulseUpdateStockDataRequest();
+        request.setOptionSymbols(symbols);
+        String response = this.marketPulseApiService.runUpdateStockOptionDataApi(request);
         logger.info("Updated option data: " + fullTimeName + "\n" + response);
         return new StockJobResult("Update stock option data", response);
     }
@@ -146,21 +173,21 @@ public class CronService {
         }
     }
 
-    public void combineExpiredOptionParquetFilesJob(String timeName) {
+    public void combineExpiredOptionParquetFilesJob(String timeName, List<String> symbols) {
         String today = dateTimeUtils.getCurrentDateString();
         String fullTimeName = today + " " + timeName;
-        OptionParquetCombineResponse response = this.marketPulseApiService.combineExpiredOptionParquetFiles();
+        OptionParquetCombineResponse response = this.marketPulseApiService.combineExpiredOptionParquetFiles(symbols);
         logger.info("Combined expired option parquet files: {}. Combined count: {}",
                 fullTimeName,
                 response == null ? null : response.getCombinedCount());
     }
 
     public void createMarketNewsSummaryRecord(String timeName) {
-        createMarketNewsSummaryRecord(timeName, false);
+        createMarketNewsRecords(planMarketNews(false, null), BuiltInJobDefinitions.MARKET_NEWS_RUNTIME_SECONDS);
     }
 
     public List<Record> createManualMarketNewsSummaryRecord() {
-        return createMarketNewsSummaryRecord("manual", true);
+        return createMarketNewsRecords(planMarketNews(true, null), BuiltInJobDefinitions.MARKET_NEWS_RUNTIME_SECONDS);
     }
 
     @Async
@@ -176,72 +203,138 @@ public class CronService {
         }
     }
 
-    private List<Record> createMarketNewsSummaryRecord(String timeName, boolean includeTimestampInTitle) {
-        String today = dateTimeUtils.getCurrentDateString();
-        String fullTimeName = today + " " + timeName;
+    public record NewsPlan(String date, String titleBase, List<List<String>> groups,
+                           Map<String, Long> completed, Set<String> noNewsSymbols, Route routing) {
+        public NewsPlan {
+            // Retries may restore an older plan that predates per-symbol reporting.
+            noNewsSymbols = noNewsSymbols == null ? new TreeSet<>() : new TreeSet<>(noNewsSymbols);
+        }
+
+        public Map<String, Object> executionDetails() {
+            List<Long> recordIds = new ArrayList<>();
+            List<String> failedSymbols = new ArrayList<>();
+            for (List<String> group : groups) {
+                Long id = completed.get(String.join(",", group));
+                if (id == null) {
+                    failedSymbols.addAll(group);
+                } else {
+                    recordIds.add(id);
+                }
+            }
+            Map<String, Object> details = new LinkedHashMap<>();
+            details.put("createdRecordIds", recordIds);
+            details.put("noNewsSymbols", List.copyOf(noNewsSymbols));
+            details.put("failedSymbols", failedSymbols);
+            return details;
+        }
+
+        private JobCheckException failure(String message, List<String> failed, List<List<String>> unfinished) {
+            Map<String, Object> details = executionDetails();
+            details.put("failedGroups", failed);
+            details.put("unfinishedGroups", unfinished);
+            details.put("newsPlan", this);
+            return new JobCheckException(message, details);
+        }
+
+        private List<List<String>> remainingGroups() {
+            return groups.stream().filter(group -> !completed.containsKey(String.join(",", group))).toList();
+        }
+    }
+
+    public NewsPlan planMarketNews(boolean includeTimestamp, List<String> selected) {
+        var now = dateTimeUtils.getCurrentDateTime();
+        String date = now.toLocalDate().toString();
+        String title = "Market News Summary " + (includeTimestamp
+                ? now.format(DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss")) : date);
+        List<String> tracked = selected == null ? marketPulseApiService.getTrackedNewsSymbols() : selected;
+        List<String> symbols = tracked.stream()
+                .filter(StringUtils::isNotBlank)
+                .map(symbol -> symbol.strip().toUpperCase(Locale.ROOT))
+                .distinct().sorted().toList();
+        if (symbols.isEmpty()) {
+            throw new IllegalStateException("No tracked news symbols");
+        }
+        List<List<String>> groups = new ArrayList<>();
+        for (int i = 0; i < symbols.size(); i += MARKET_NEWS_SUMMARY_SYMBOLS_PER_RECORD) {
+            groups.add(symbols.subList(i, Math.min(i + MARKET_NEWS_SUMMARY_SYMBOLS_PER_RECORD, symbols.size())));
+        }
+        return new NewsPlan(date, title, groups, new LinkedHashMap<>(), Set.of(), marketPulseApiService.newsRoute());
+    }
+
+    public List<Record> createMarketNewsRecords(NewsPlan plan, long runtimeSeconds) {
         User admin = userService.findByUsername(adminUsername);
         if (admin == null) {
-            throw new IllegalStateException("Admin user not found: " + adminUsername);
+            throw plan.failure("Admin user not found: " + adminUsername, List.of(), plan.remainingGroups());
         }
-
-        StockNewsSummaryResponse response = marketPulseApiService.getTrackedStockNewsSummary();
-        List<StockNewsSymbolSummaryResponse> summaries = getSortedMarketNewsSummaries(response);
-        if (summaries.isEmpty()) {
-            summaries = List.of(getEmptyMarketNewsSummary());
+        if (runtimeSeconds <= 0) {
+            throw plan.failure("Market news time budget exhausted", List.of(), plan.remainingGroups());
         }
-
-        List<Record> savedRecords = new ArrayList<>();
-        String titleBase = includeTimestampInTitle
-                ? "Market News Summary " + dateTimeUtils.getCurrentDateTime().format(DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss"))
-                : "Market News Summary " + today;
-
-        for (int index = 0; index < summaries.size(); index += MARKET_NEWS_SUMMARY_SYMBOLS_PER_RECORD) {
-            List<StockNewsSymbolSummaryResponse> chunk = summaries.subList(
-                    index,
-                    Math.min(index + MARKET_NEWS_SUMMARY_SYMBOLS_PER_RECORD, summaries.size())
-            );
-            List<String> symbols = chunk.stream().map(this::normalizeSymbol).filter(symbol -> !symbol.isBlank()).toList();
-            String title = titleBase + " " + StringUtils.join(symbols, "-");
-            String content = buildMarketNewsSummaryContent(response == null ? null : response.getGeneratedAt(), chunk);
-            List<String> labels = new ArrayList<>(List.of("MARKET_NEWS_SUMMARY", "MARKET_PULSE", today));
-            labels.addAll(symbols);
-            Record record = new Record(title, admin, content, true);
-            Record savedRecord = recordService.createRecord(
-                    record,
-                    Collections.emptyList(),
-                    Collections.emptyList(),
-                    labels,
-                    admin,
-                    null,
-                    true,
-                    Map.of("source", "market_pulse", "summary_date", today, "symbols", StringUtils.join(symbols, ","))
-            );
-            qdrantEmbeddingService.upsertRecordAsync(savedRecord, admin);
-            savedRecords.add(savedRecord);
-            logger.info("Created market news summary record {} for {} symbols {}", savedRecord.getId(), fullTimeName, StringUtils.join(symbols, ","));
+        long deadline = System.nanoTime() + Duration.ofSeconds(runtimeSeconds).toNanos();
+        var pool = Executors.newFixedThreadPool(Math.max(1, Math.min(4, parallelGroups)));
+        var results = new ExecutorCompletionService<StockNewsSummaryResponse>(pool);
+        Map<Future<StockNewsSummaryResponse>, List<String>> pending = new LinkedHashMap<>();
+        List<Record> saved = new ArrayList<>();
+        List<String> failed = new ArrayList<>();
+        try {
+            for (List<String> group : plan.remainingGroups()) {
+                pending.put(results.submit(() -> marketPulseApiService.getStockNewsSummary(group, plan.date(), plan.routing())), group);
+            }
+            // Only the coordinator writes records. Late HTTP responses cannot publish after cancellation.
+            while (!pending.isEmpty()) {
+                long remaining = deadline - System.nanoTime();
+                if (remaining <= 0) break;
+                var ready = results.poll(remaining, TimeUnit.NANOSECONDS);
+                if (ready == null || System.nanoTime() >= deadline) break;
+                List<String> group = pending.remove(ready);
+                String key = String.join(",", group);
+                try {
+                    Record record = saveNewsGroup(plan, group, ready.get(), admin);
+                    plan.completed().put(key, record.getId());
+                    saved.add(record);
+                    qdrantEmbeddingService.upsertRecordAsync(record, admin);
+                    logger.info("Saved market news record {} for {}", record.getId(), key);
+                } catch (ExecutionException | RuntimeException e) {
+                    logger.error("Market news group {} failed", key, e);
+                    failed.add(key);
+                }
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        } finally {
+            pending.keySet().forEach(task -> task.cancel(true));
+            pool.shutdownNow();
         }
-        return savedRecords;
+        if (!failed.isEmpty() || !pending.isEmpty()) {
+            throw plan.failure("Market news saved %d of %d groups, %d failed, %d unfinished"
+                    .formatted(plan.completed().size(), plan.groups().size(), failed.size(), pending.size()),
+                    failed, new ArrayList<>(pending.values()));
+        }
+        return saved;
     }
 
-    private List<StockNewsSymbolSummaryResponse> getSortedMarketNewsSummaries(StockNewsSummaryResponse response) {
-        if (response == null || response.getSummaries() == null) {
-            return new ArrayList<>();
+    private Record saveNewsGroup(NewsPlan plan, List<String> group, StockNewsSummaryResponse response, User admin) {
+        List<StockNewsSymbolSummaryResponse> summaries = response.getSummaries().stream()
+                .sorted(Comparator.comparing(this::normalizeSymbol)).toList();
+        if (!group.equals(summaries.stream().map(this::normalizeSymbol).toList())) {
+            throw new IllegalStateException("Incomplete or unexpected market news group");
         }
-        return response.getSummaries().stream()
-                .sorted((left, right) -> normalizeSymbol(left).compareTo(normalizeSymbol(right)))
-                .toList();
-    }
-
-    private StockNewsSymbolSummaryResponse getEmptyMarketNewsSummary() {
-        StockNewsSymbolSummaryResponse item = new StockNewsSymbolSummaryResponse();
-        item.setSymbol("MARKET");
-        item.setSummary("No market news summaries were returned.");
-        item.setArticleCount(0);
-        return item;
+        // A retry can find a story for a symbol that previously had none.
+        plan.noNewsSymbols().removeAll(group);
+        summaries.stream()
+                .filter(item -> item.isInstrumentResolved() && Integer.valueOf(0).equals(item.getArticleCount()))
+                .map(this::normalizeSymbol)
+                .forEach(plan.noNewsSymbols()::add);
+        String title = plan.titleBase() + " " + String.join("-", group);
+        String content = buildMarketNewsSummaryContent(response.getGeneratedAt(), summaries);
+        List<String> labels = new ArrayList<>(List.of("MARKET_NEWS_SUMMARY", "MARKET_PULSE", plan.date()));
+        labels.addAll(group);
+        return recordService.createRecord(new Record(title, admin, content, true), List.of(), List.of(), labels,
+                admin, null, true, Map.of("source", "market_pulse", "summary_date", plan.date(),
+                        "symbols", String.join(",", group)));
     }
 
     private String normalizeSymbol(StockNewsSymbolSummaryResponse item) {
-        return item == null || item.getSymbol() == null ? "" : item.getSymbol().trim().toUpperCase();
+        return item == null || item.getSymbol() == null ? "" : item.getSymbol().trim().toUpperCase(Locale.ROOT);
     }
 
     private String buildMarketNewsSummaryContent(String generatedAt, List<StockNewsSymbolSummaryResponse> summaries) {
@@ -254,7 +347,26 @@ public class CronService {
         }
         for (StockNewsSymbolSummaryResponse item : summaries) {
             sb.append(normalizeSymbol(item)).append("\n");
-            sb.append(item.getSummary() == null || item.getSummary().isBlank() ? "No summary available." : item.getSummary());
+            List<StockNewsArticleResponse> articles = item.getArticles() == null ? List.of()
+                    : item.getArticles().stream().filter(Objects::nonNull).toList();
+            boolean perStory = articles.stream().anyMatch(article -> StringUtils.isNotBlank(article.getNewsSummary()));
+            if (!perStory) {
+                // Support records generated during a rolling upgrade from the aggregate API.
+                sb.append(StringUtils.defaultIfBlank(item.getSummary(), "No summary available.").stripTrailing());
+            }
+            var seen = new HashSet<String>();
+            for (StockNewsArticleResponse article : articles) {
+                String link = StringUtils.trimToEmpty(article.getLink());
+                if (!link.matches("(?iU)https?://[^\\s/?#]\\S*") || !seen.add(link)) continue;
+                if (perStory) {
+                    if (StringUtils.isBlank(article.getNewsSummary())) {
+                        throw new IllegalStateException("Missing news paragraph for " + link);
+                    }
+                    if (seen.size() > 1) sb.append("\n\n");
+                    sb.append(article.getNewsSummary().strip().replaceAll("\\s+", " "));
+                }
+                sb.append('\n').append(link);
+            }
             sb.append("\n\n");
         }
         return sb.toString().trim();

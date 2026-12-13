@@ -27,6 +27,22 @@ Built-in definitions are reset from code during startup. Change code defaults, n
 
 Executions that remain `QUEUED`/`RUNNING` beyond their configured maximum runtime become `TIMEOUT`. Retry state is durable. Failure email is sent only after retries are exhausted; status-check jobs fail visibly without sending failure email.
 
+## Manual data updates
+
+In Admin Tools, **Run** opens the symbol editor for data updates. All symbols start checked. Unchecking excludes a symbol from this execution only. **Delete** stages removal from the shared file, and adding a symbol selects it immediately. **Reset** restores the list and selections from when the page loaded. **Save and Run** persists additions and deletions and starts the job with the checked symbols. At least one symbol must be selected across the job.
+
+| Job | Editable files under `market_pulse/resources/symbols` |
+| --- | --- |
+| Daytime option update | `option_symbols.txt` |
+| After-close refresh | `symbols.txt` for daily history and `option_symbols.txt` for options |
+| Market news summary | `news_symbols.txt` |
+| Combine expired option Parquet files | `option_symbols.txt` for manual runs |
+| Standalone stock daily history, if configured | `symbols.txt` |
+
+For an after-close run, clearing all checks in one list skips that step. Manual Parquet runs process only selected folders that exist. The scheduled Parquet job still scans all stored option folders. Deleting a ticker from a list leaves its historical data intact.
+
+Spring saves the checked lists in the execution's `parameters.runSymbols`, keeping schedule settings and preserving the selection across retries. A skipped run leaves files unchanged. Market Pulse checks all file versions together before writing. A conflict returns HTTP 409 with added and removed symbols or an order or formatting change. No job starts on conflict. Review the message, then use **Reload latest lists** to discard the draft and start from the latest files.
+
 ## Check Result Semantics
 
 An endpoint call completing without an exception does not automatically make a check healthy. Handlers build structured details and throw `JobCheckException` when those details show an issue. `JobExecutionService` records the execution as `FAILED` while preserving the summary/details for the admin page.
@@ -77,15 +93,41 @@ The existing admin stock email includes the saved score and period or the index 
 
 ## Market-News Job
 
-`MARKET_NEWS_SUMMARY_RECORD` is scheduled and tracked by Spring Boot, but all AI behavior belongs to Market Pulse:
+`MARKET_NEWS_SUMMARY_RECORD` starts at 21:30 Eastern on weekdays. The built-in definition allows 90 minutes per attempt and one automatic retry. The handler reserves the final 30 seconds for persistence and job bookkeeping.
 
-- Spring calls `/news/stock-summary` with a short-lived system `llm` token.
-- Market Pulse runs one SearXNG-backed LangChain agent per symbol.
-- `STOCK_NEWS_MAX_CONCURRENT_AGENTS` controls concurrency and is capped at 4.
-- Market Pulse returns structured summaries/article references and provider/model metadata.
-- Spring groups results into public records, adds date/market/symbol labels, persists them, and queues Qdrant upserts.
+| Layer | Limit |
+| --- | --- |
+| Spring group workers | `jobs.market-news.parallel-groups` defaults to 3, range 1–4 |
+| Spring HTTP read | 30 seconds for the symbol list, 46 minutes per summary request |
+| Market Pulse | 45 minutes per summary request, including time waiting for capacity |
+| Symbol processing | `STOCK_NEWS_MAX_CONCURRENT_AGENTS` defaults to 4 per process, range 1–4 |
+| News inference | `STOCK_NEWS_MAX_CONCURRENT_GENERATIONS` defaults to 2 per process, range 1–4 |
+| Local news model | At least 300 seconds of client timeout per call. Larger configured values take precedence. |
 
-There is no Java news prompt/token limit and no Yahoo-news backup summary in this active job.
+The record size is three symbols regardless of worker count. A local LM Studio server with a single inference slot can use `STOCK_NEWS_MAX_CONCURRENT_GENERATIONS=1` while retrieval continues in parallel.
+
+Spring saves each completed group independently. In the admin page's raw execution JSON, `details.createdRecordIds` lists saved records. Two sorted arrays show the outcome for individual symbols.
+
+- `noNewsSymbols` lists verified instruments with zero daily stories. A saved record can contain a no-news notice.
+- `failedSymbols` lists all symbols in groups with no saved record, including unfinished groups. A symbol can appear in both lists if the search found no news and the record save failed.
+
+Failed attempts also include `failedGroups`, `unfinishedGroups` and the original `newsPlan`. A retry retains no-news results from saved groups and refreshes the lists for groups it processes again. Automatic retries reuse the reporting date and skip completed groups. A separate manual run creates a fresh plan. The coordinator stops accepting results at its deadline, so late HTTP responses cannot create additional records.
+
+## LLM model settings and cost
+
+Open **Admin Tools → LLM model settings** above Other Jobs. Save settings applies all rows together for future runs. These settings are shared by admins. A news run keeps its original routing across groups and retries.
+
+| Service | Initial model | Initial fallback |
+| --- | --- | --- |
+| Daily market news, Record labels, Chat to record | Primary LM Studio | GPT-6 Luna if configured, then backup LM Studio |
+| Health check | All configured models | Each is tested independently |
+| Interactive chat | Available local model when possible | Same-model buffered reply if LM Studio rejects streaming |
+
+For generation jobs, **Auto** uses the initial fallback order for primary LM Studio. With an OpenAI primary it tries primary and backup LM Studio. With backup LM Studio it tries primary LM Studio. Select a specific fallback for a single alternative or **Off** to keep inference on one model. Cloud options are GPT-6 Luna for economy and GPT-6.2 Sol for performance. Selecting a cloud model or allowing cloud fallback can send the job input to OpenAI. Chat to record uses its own preferences even when the conversation used a local model.
+
+**Usage and cost** opens the admin report for today, the last 7 or 30 calendar days, or this month. It groups calls by service, requested and actual model, and day. A single user action may produce several calls including tool follow-ups, corrections and fallback attempts. Health probes also count. Opening the model picker generates no completions.
+
+Costs are estimates from [OpenAI standard token pricing](https://developers.openai.com/api/docs/pricing). Input includes cached tokens, priced separately. Local inference has zero API cost. Calls missing token counts are flagged and missing cloud usage is excluded from the estimate. Tracking starts at deployment and covers this Market Pulse instance only. Stopping a browser request may still incur provider costs.
 
 ## LLM and Service Health Jobs
 
@@ -93,9 +135,9 @@ Keep these concepts separate:
 
 - Market Pulse health checks FastAPI reachability.
 - LLM health calls Market Pulse `/llm/health` and reports provider availability/selection.
-- The actual chat path additionally includes Spring request serialization, short-lived token issuance, Market Pulse validation, MCP tool loading, and agent execution.
+- The actual chat path additionally includes Spring request serialization, short-lived token issuance, Market Pulse validation and model execution. Only tool-using requests exercise their search dependencies.
 
-When chat UI fails while health is green, inspect the Spring `/api/llm/chat` response and both service logs; do not assume the local model is the only possible failure point.
+When chat UI fails while health is green, inspect the Spring `/api/llm/chat/stream` response and both service logs; do not assume the local model is the only possible failure point.
 
 ## Record Alert Scheduler
 

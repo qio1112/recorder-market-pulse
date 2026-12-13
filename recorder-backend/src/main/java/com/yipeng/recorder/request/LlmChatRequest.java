@@ -8,6 +8,15 @@ public class LlmChatRequest {
     private List<LlmChatMessage> messages = new ArrayList<>();
     private boolean includeRelatedRecords;
     private String chatMode;
+    private String model;
+
+    public String getModel() {
+        return model;
+    }
+
+    public void setModel(String model) {
+        this.model = model;
+    }
 
     public List<LlmChatMessage> getMessages() {
         return messages;

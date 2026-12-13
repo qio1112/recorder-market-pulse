@@ -40,9 +40,9 @@ class StockAfterCloseRefreshJobHandlerTests {
                 "addedRows", 1,
                 "symbols", List.of(symbolDetail)
         );
-        when(cronService.updateStockOptionDataJob("16:30"))
+        when(cronService.updateStockOptionDataJob("16:30", null))
                 .thenReturn(new CronService.StockJobResult("Update stock option data", "done"));
-        when(cronService.updateStockDailyHistory("16:30"))
+        when(cronService.updateStockDailyHistory("16:30", null))
                 .thenReturn(new CronService.StockJobResult(
                         "Update stock daily history",
                         "Updated 1 symbol.",

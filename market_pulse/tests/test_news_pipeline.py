@@ -1,0 +1,450 @@
+import asyncio
+from datetime import datetime, timezone
+
+import pytest
+
+from main.data_source.instrument_profile import (
+    ProfileResolver,
+    from_listing,
+    from_metadata,
+)
+from main.llm.registry import build_registry
+from main.llm.runtime.contracts import Turn
+from main.llm.schemas import NewsArticle, StockNewsRequest
+from main.llm.services.stock_news.config import CONFIG
+from main.llm.services.stock_news.retrieval import query_for, select_articles
+from main.llm.tools.web_search import SearchUnavailable
+
+
+def profile(symbol):
+    data = {
+        "MSFT": ("EQUITY", "Microsoft Corporation", ""),
+        "AMD": ("EQUITY", "Advanced Micro Devices, Inc.", ""),
+        "QQQ": ("ETF", "Invesco QQQ Trust", "Tracks the NASDAQ-100 Index"),
+        "SPY": ("ETF", "SPDR S&P 500 ETF Trust", ""),
+        "BOND": ("ETF", "Issuer 20+ Year Treasury Bond ETF", ""),
+        "INVERSE": ("ETF", "Inverse 2x Nasdaq-100 ETF", ""),
+    }
+    if symbol not in data:
+        return None
+    kind, name, desc = data[symbol]
+    return from_metadata(
+        symbol,
+        dict(
+            symbol=symbol,
+            quoteType=kind,
+            longName=name,
+            longBusinessSummary=desc,
+            industry="Semiconductors" if symbol == "AMD" else "",
+        ),
+    )
+
+
+@pytest.mark.parametrize(
+    "symbol,expected",
+    [
+        ("MSFT", "Microsoft Corporation business"),
+        ("AMD", "Advanced Micro Devices, Inc. Semiconductors"),
+        ("SPY", "S&P 500"),
+        ("QQQ", "NASDAQ-100"),
+        ("BOND", "20+ Year Treasury"),
+        ("INVERSE", "Inverse 2x Nasdaq-100"),
+    ],
+)
+def test_query_uses_verified_subject(symbol, expected):
+    assert expected in query_for(profile(symbol))
+
+
+def test_ambiguous_or_incomplete_profiles():
+    assert from_metadata("QQQ", dict(symbol="QQQ", quoteType="ETF", longName="Unspecified fund")) is None
+    assert (
+        from_metadata(
+            "QQQ",
+            dict(symbol="QQQ", quoteType="ETF", longName="Unspecified fund"),
+            ("Apple", "Microsoft"),
+        ).exposure
+        == "Apple Microsoft"
+    )
+    assert from_metadata("AMD", dict(symbol="OTHER", quoteType="EQUITY", longName="Other")) is None
+    listing = NewsArticle(
+        title="Microsoft Corporation Common Stock (MSFT)",
+        link="https://www.nasdaq.com/market-activity/stocks/msft",
+    )
+    assert from_listing("MSFT", [listing]).name == "Microsoft Corporation"
+    assert from_listing("OTHER", [listing]) is None
+    assert (
+        from_listing("MSFT", [listing.model_copy(update={"link": "https://example.com/MSFT"})]) is None
+    )
+
+
+def test_filter_dates_relevance_and_duplicates():
+    good = NewsArticle(
+        title="Microsoft releases a new product",
+        link="https://sample.test/foo",
+        publish_time="2026-04-01",
+    )
+    articles = [
+        good.model_copy(update={"publish_time": "2024-01-01"}),
+        good.model_copy(update={"title": "MSFT unrelated ticker collision"}),
+        good,
+        good.model_copy(update={"link": good.link + "?utm_source=x", "title": "Other Microsoft news"}),
+        good.model_copy(update={"link": "https://other.test", "title": good.title + "!"}),
+    ]
+    assert select_articles(
+        profile("MSFT"), articles, datetime(2026, 4, 1, tzinfo=timezone.utc), 5, CONFIG
+    ) == [good]
+
+
+class Search:
+    def __init__(self):
+        self.queries = []
+        self.active = self.peak = 0
+
+    async def search(self, query, *, news=False, limit=10, news_range="day"):
+        self.queries.append((query, news))
+        self.active += 1
+        self.peak = max(self.peak, self.active)
+        await asyncio.sleep(0.01)
+        self.active -= 1
+        if not news or "Treasury" in query:
+            return []
+        return [
+            NewsArticle(
+                title=query + " rises after earnings",
+                link="https://source.test/story",
+                publish_time="just now",
+            )
+        ]
+
+
+def test_mixed_batch_preserves_order_and_evidence(runtime):
+    search = Search()
+    registry = build_registry(
+        runtime=runtime, web=search, resolver=ProfileResolver(search, fetch=profile)
+    )
+    runtime.client.script.extend(
+        [Turn('{"stories":[{"article_id":9,"summary":"invalid"}]}')]
+        + [
+            Turn(
+                '{"stories":[{"article_id":1,"summary":"Source summary."},{"article_id":1,"summary":"Source summary."}]}'
+            )
+        ]
+        * 4
+    )
+    request = StockNewsRequest(
+        symbols=["MSFT", "spy", "AMD", "QQQ", "SPY", "BOND", "UNKNOWN"], max_workers=2
+    )
+    response = asyncio.run(registry.run("stock_news", request))
+    assert [s.symbol for s in response.summaries] == ["MSFT", "SPY", "AMD", "QQQ", "BOND", "UNKNOWN"]
+    assert response.summaries[0].articles[0].link == "https://source.test/story"
+    assert [s.article_count for s in response.summaries] == [1, 1, 1, 1, 0, 0]
+    assert response.summaries[-2].instrument_resolved
+    assert not response.summaries[-1].instrument_resolved
+    assert "Insufficient" in response.summaries[-1].summary
+    assert search.peak <= 2 and len(search.queries) == 11
+    assert all(q != "UNKNOWN" and (news or "site:nasdaq.com" in q) for q, news in search.queries)
+    assert len(runtime.client.calls) == 5 and not any(c["tools"] for c in runtime.client.calls)
+
+
+def test_all_unresolved_and_mcp_failure_are_errors(runtime):
+    search = Search()
+    registry = build_registry(
+        runtime=runtime, web=search, resolver=ProfileResolver(search, fetch=profile)
+    )
+    with pytest.raises(RuntimeError, match="verified"):
+        asyncio.run(registry.run("stock_news", StockNewsRequest(symbols=["UNKNOWN"])))
+
+    async def fail(*args, **kwargs):
+        raise SearchUnavailable("offline")
+
+    search.search = fail
+    with pytest.raises(SearchUnavailable):
+        asyncio.run(registry.run("stock_news", StockNewsRequest(symbols=["AMD"])))
+    assert not runtime.client.calls
+
+
+def test_cache_coalesces_and_expires_etf_metadata():
+    calls = []
+
+    def fetch(symbol):
+        calls.append(symbol)
+        return profile(symbol)
+
+    async def run():
+        resolver = ProfileResolver(Search(), fetch=fetch, etf_ttl=0)
+        await asyncio.gather(resolver.resolve("MSFT"), resolver.resolve("MSFT"))
+        await resolver.resolve("SPY")
+        await resolver.resolve("SPY")
+
+    asyncio.run(run())
+    assert calls == ["MSFT", "SPY", "SPY"]
+
+
+def test_matching_amazon_and_index_variants():
+    settings = CONFIG
+    now = datetime.now(timezone.utc)
+    amazon = from_metadata("AMZN", dict(symbol="AMZN", quoteType="EQUITY", longName="Amazon.com, Inc."))
+    for item, title in [(amazon, "Amazon quarterly results"), (profile("SPY"), "S&P500 stocks")]:
+        article = NewsArticle(title=title, link="https://example.test/", publish_time=now.isoformat())
+        assert select_articles(item, [article], now, 5, settings) == [article]
+
+
+@pytest.mark.parametrize(
+    "symbol,company,headline,match",
+    [
+        ("WIX", "Wix.com Ltd.", "Wix.com Ltd. announces quarterly results", True),
+        ("WIX", "Wix.com Ltd.", "Wix.com increases guidance", True),
+        ("WIX", "Wix.com Ltd.", "WIX unrelated ticker collision", False),
+        ("ABC", "ABC Corporation", "ABC Corporation raises guidance", True),
+        ("ABC", "ABC Corporation", "ABC reports unrelated news", False),
+    ],
+)
+def test_verified_company_name_that_shortens_to_ticker(symbol, company, headline, match):
+    now = datetime.now(timezone.utc)
+    issuer = from_metadata(
+        symbol, dict(symbol=symbol, quoteType="EQUITY", longName=company, shortName=symbol)
+    )
+    article = NewsArticle(title=headline, link="https://example.test/", publish_time=now.isoformat())
+    assert select_articles(issuer, [article], now, 5, CONFIG) == ([article] if match else [])
+
+
+def test_repeated_retrieval_shared_across_two_etfs(runtime):
+    class SameIndex:
+        async def resolve(self, symbol):
+            from dataclasses import replace
+
+            return replace(profile("SPY"), symbol=symbol)
+
+    search = Search()
+    registry = build_registry(runtime=runtime, web=search, resolver=SameIndex())
+    runtime.client.script.extend([Turn('{"stories":[{"article_id":1,"summary":"Stocks moved."}]}')] * 2)
+    result = asyncio.run(registry.run("stock_news", StockNewsRequest(symbols=["SPY", "VOO"])))
+    assert [s.symbol for s in result.summaries] == ["SPY", "VOO"]
+    assert search.queries == [("S&P 500 market news", True), ("S&P 500", True)]
+
+
+def test_news_generation_limit_is_independent_from_search(runtime, monkeypatch):
+    from main.llm.services.stock_news import StockNewsService
+    from main.llm.services.stock_news.config import worker_limit
+
+    monkeypatch.setenv("STOCK_NEWS_MAX_CONCURRENT_GENERATIONS", "100")
+    assert worker_limit("STOCK_NEWS_MAX_CONCURRENT_GENERATIONS", 1) == 4
+    monkeypatch.setattr(
+        StockNewsService, "config", CONFIG.model_copy(update={"workers": 4, "generations": 1})
+    )
+    search = Search()
+    registry = build_registry(
+        runtime=runtime, web=search, resolver=ProfileResolver(search, fetch=profile)
+    )
+    active = 0
+    calls = 0
+
+    async def generate(*args):
+        nonlocal active, calls
+        assert active == 0
+        active += 1
+        calls += 1
+        await asyncio.sleep(0.01)
+        active -= 1
+        return Turn('{"stories":[{"article_id":1,"summary":"Source summary."}]}')
+
+    runtime.client.complete = generate
+    asyncio.run(registry.run("stock_news", StockNewsRequest(symbols=["AMD", "MSFT", "QQQ", "SPY"])))
+    assert calls == 4
+    assert search.peak > 1
+
+
+@pytest.mark.parametrize(
+    "stamp,keep",
+    [
+        ("2026-12-12T05:00:00Z", True),
+        ("2026-12-12T04:59:59Z", False),
+        ("2026-12-13T00:30:00Z", True),
+        ("2026-12-13T02:30:00Z", False),
+        ("2026-12-12", True),
+        ("2026-12-11", False),
+        ("18 hours ago", True),
+        ("22 hours ago", False),
+        ("50 minutes ago", True),
+        (None, False),
+        ("undated", False),
+    ],
+)
+def test_local_reporting_day_boundaries(stamp, keep):
+    from zoneinfo import ZoneInfo
+
+    now = datetime(2026, 12, 12, 20, tzinfo=ZoneInfo("America/New_York"))
+    article = NewsArticle(
+        title="Microsoft announced a new release", publish_time=stamp, link="https://news.test/a"
+    )
+    result = select_articles(profile("MSFT"), [article], now, 5, CONFIG)
+    assert bool(result) == keep
+    if keep and str(stamp).endswith("ago"):
+        assert datetime.fromisoformat(result[0].publish_time).date() == now.date()
+
+
+@pytest.mark.parametrize(
+    "summary,ids",
+    [
+        ("Microsoft is a multinational technology company.", [1]),
+        ("Microsoft specializes in software and cloud services.", [1]),
+        ("", []),
+        ("Microsoft sells software.", []),
+    ],
+)
+def test_model_cannot_fill_a_daily_brief_with_background(runtime, summary, ids):
+    import json
+
+    search = Search()
+    registry = build_registry(
+        runtime=runtime, web=search, resolver=ProfileResolver(search, fetch=profile)
+    )
+    runtime.client.script.append(
+        Turn(json.dumps(dict(stories=[dict(summary=summary, article_id=i) for i in ids])))
+    )
+    result = asyncio.run(registry.run("stock_news", StockNewsRequest(symbols=["MSFT"])))
+    item = result.summaries[0]
+    assert item.summary.startswith("No verified news for ")
+    assert item.articles == [] and item.article_count == 0
+
+
+def test_daily_search_filters_undated_and_older_news_even_on_supplemental_search(runtime):
+    import json
+
+    from main.llm.runtime.contracts import Context
+    from main.llm.services.stock_news import StockNewsService
+
+    class Feed:
+        def __init__(self):
+            self.calls = []
+
+        async def search(self, query, *, news, news_range, limit):
+            self.calls.append((query, news_range))
+            if news_range == "day":
+                return [
+                    NewsArticle(title="Microsoft company profile", publish_time="10 minutes ago"),
+                    NewsArticle(title="Microsoft announced dividends"),
+                ]
+            return [
+                NewsArticle(title="Microsoft issued bonds", publish_time="1 day ago"),
+                NewsArticle(
+                    title="Microsoft released a patch",
+                    link="https://example.test/patch",
+                    publish_time="2 hours ago",
+                ),
+            ]
+
+    feed = Feed()
+    service = StockNewsService(runtime, feed, ProfileResolver(feed, fetch=profile))
+    context = Context(now=datetime.fromisoformat("2026-12-13T01:00:00+00:00"))
+    runtime.client.script.append(
+        Turn('{"stories":[{"article_id":1,"summary":"Microsoft released a patch."}]}')
+    )
+    response = asyncio.run(service.run(StockNewsRequest(symbols=["MSFT"]), context))
+    assert feed.calls == [("Microsoft Corporation business news", "day"), ("Microsoft", "week")]
+    payload = json.loads(runtime.client.calls[0]["messages"][1]["content"])
+    assert payload["today"] == "2026-12-12"
+    assert [r["title"] for r in payload["results"]] == ["Microsoft released a patch"]
+    assert response.summaries[0].articles[0].link == "https://example.test/patch"
+
+
+def test_numeric_source_markers_stay_out_of_the_paragraph():
+    from main.llm.services.stock_news.service import clean_summary
+
+    assert clean_summary("Earnings rose 5%. (2, 3) Shares gained $2.50. [2]") == (
+        "Earnings rose 5%. Shares gained $2.50."
+    )
+    assert clean_summary("Shares closed at $2.50") == "Shares closed at $2.50"
+    assert clean_summary("Shares gained 2%. 3") == "Shares gained 2%."
+    assert (
+        clean_summary("Revenue reached $2.5 billion in 2026.") == "Revenue reached $2.5 billion in 2026."
+    )
+
+
+def test_story_ids_pair_paragraphs_with_their_own_sources_across_midnight(runtime):
+    import json
+
+    from main.llm.runtime.contracts import Context
+    from main.llm.services.stock_news import StockNewsService
+
+    class Feed:
+        async def search(self, query, **kwargs):
+            return [
+                NewsArticle(
+                    title="Microsoft " + title,
+                    summary="Original snippet",
+                    link="https://example.test/" + str(i),
+                    publish_time="30 minutes ago",
+                )
+                for i, title in enumerate(
+                    ["issued bonds", "released a patch", "earlier session recap"], 1
+                )
+            ]
+
+    feed = Feed()
+    service = StockNewsService(runtime, feed, ProfileResolver(feed, fetch=profile))
+    context = Context(now=datetime.fromisoformat("2026-12-13T05:10:00+00:00"))
+    runtime.client.script.append(
+        Turn(
+            json.dumps(
+                {
+                    "stories": [
+                        {"article_id": 2, "summary": "Patch released.\nIt fixes a bug. [2]"},
+                        {"article_id": 3, "summary": "Microsoft fell 2.9% on Thursday, Dec. 10."},
+                        {"article_id": 1, "summary": "Bonds issued."},
+                        {"article_id": 2, "summary": "Duplicate."},
+                    ]
+                }
+            )
+        )
+    )
+    result = asyncio.run(
+        service.run(StockNewsRequest(symbols=["MSFT"], reporting_date="2026-12-12"), context)
+    )
+    item = result.summaries[0]
+    assert len(runtime.client.calls) == 1
+    assert "https://" not in runtime.client.calls[0]["messages"][1]["content"]
+    assert item.summary == "Patch released. It fixes a bug.\n\nBonds issued."
+    assert [(a.news_summary, a.link, a.summary) for a in item.articles] == [
+        ("Patch released. It fixes a bug.", "https://example.test/2", "Original snippet"),
+        ("Bonds issued.", "https://example.test/1", "Original snippet"),
+    ]
+
+
+def test_concurrent_groups_share_worker_and_inference_limits(runtime, monkeypatch):
+    from main.llm.services.stock_news import StockNewsService
+
+    monkeypatch.setattr(
+        StockNewsService, "config", CONFIG.model_copy(update={"workers": 3, "generations": 2})
+    )
+    search = Search()
+    registry = build_registry(
+        runtime=runtime, web=search, resolver=ProfileResolver(search, fetch=profile)
+    )
+    active = peak = 0
+
+    async def generate(provider, *args):
+        nonlocal active, peak
+        active += 1
+        peak = max(active, peak)
+        await asyncio.sleep(0.02)
+        active -= 1
+        assert provider.timeout_seconds == 300
+        return Turn('{"stories":[{"article_id":1,"summary":"Prices rose."}]}')
+
+    runtime.providers[0] = runtime.providers[0].model_copy(update={"resolve_local_model": True})
+    runtime.client.complete = generate
+
+    async def run():
+        return await asyncio.gather(
+            *(
+                registry.run("stock_news", StockNewsRequest(symbols=group))
+                for group in [["MSFT", "AMD"], ["SPY", "QQQ"]]
+            )
+        )
+
+    groups = asyncio.run(run())
+    assert [len(group.summaries) for group in groups] == [2, 2]
+    assert peak == 2
+    assert 1 < search.peak <= 3
+    assert runtime.providers[0].timeout_seconds == 1

@@ -2,7 +2,7 @@
 
 from typing import Optional
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
 
 from main.data_source.option_format_conversion import (
@@ -12,6 +12,7 @@ from main.data_source.option_format_conversion import (
     convert_csv_to_parquet,
 )
 from main.data_source.option_parquet_reader import OptionParquetReader
+from main.llm.security import require_symbol_admin
 from main.utils.logger_utils import setup_logging
 
 
@@ -133,10 +134,21 @@ def convert_all_option_csv_to_parquet(source_data_folder_name: str = ""):
     }
 
 
+@router.post("/combine-expired-parquet", dependencies=[Depends(require_symbol_admin)])
+def combine_selected_option_parquet(symbols: list[str]):
+    if not symbols:
+        raise HTTPException(400, "Select at least one option symbol.")
+    return _combine_expired(set(symbols))
+
+
 @router.get("/combine-expired-parquet")
 def combine_expired_option_parquet():
+    return _combine_expired(None)
+
+
+def _combine_expired(symbols):
     try:
-        combined_count = combine_expired_parquet_files()
+        combined_count = combine_expired_parquet_files(symbols=symbols)
     except Exception as exc:  # pragma: no cover - surface runtime errors to clients
         logger.exception("combining expired option parquet files failed")
         raise HTTPException(

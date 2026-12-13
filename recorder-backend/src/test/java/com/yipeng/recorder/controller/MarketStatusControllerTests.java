@@ -62,7 +62,7 @@ class MarketStatusControllerTests {
     void setUp() {
         RestTemplateBuilder builder = new RestTemplateBuilder()
                 .additionalCustomizers(template -> template.setRequestFactory(restTemplate.getRequestFactory()));
-        MarketPulseApiService gateway = new MarketPulseApiService(restTemplate, builder, null, null);
+        MarketPulseApiService gateway = new MarketPulseApiService(restTemplate, builder, null, null, null);
         ReflectionTestUtils.setField(gateway, "marketPulseBaseUrl", MARKET_PULSE_URL);
         marketStatus = new MarketStatusService(stockHistory, gateway, readings);
         mvc = MockMvcBuilders.standaloneSetup(new MarketStatusController(marketStatus, users))

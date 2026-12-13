@@ -1,9 +1,8 @@
 """Qdrant-backed record embedding APIs."""
 
 from typing import List, Optional
-import logging
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, ConfigDict, Field
 
 from main.llm import qdrant_embeddings as qe
@@ -13,25 +12,9 @@ from main.utils.logger_utils import setup_logging
 router = APIRouter(prefix="/qdrant", tags=["qdrant"])
 logger = setup_logging("qdrant_api")
 
-# Load once per process
-_QDRANT = qe.get_qdrant_client()
-_EMBED_MODEL = qe.get_embed_model()
 
-
-def _ensure_default_collection():
-    try:
-        vector_dim = _EMBED_MODEL.get_sentence_embedding_dimension()
-        qe.ensure_collection(_QDRANT, qe.COLLECTION, vector_dim)
-        logger.info("Ensured Qdrant collection '%s' exists", qe.COLLECTION)
-    except Exception as exc:  # pragma: no cover - startup safety
-        logger.error("Failed to ensure Qdrant collection '%s': %s", qe.COLLECTION, exc)
-
-
-_ensure_default_collection()
-
-
-def _get_clients():
-    return _QDRANT, _EMBED_MODEL
+def _resources(request: Request) -> qe.QdrantResources:
+    return request.app.state.qdrant
 
 
 class QdrantApiModel(BaseModel):
@@ -47,9 +30,7 @@ class UpsertRequest(QdrantApiModel):
     title: Optional[str] = None
     created_at: Optional[str] = None
     modified_at: Optional[str] = None
-    chunk_words: Optional[int] = Field(
-        default=None, gt=0, description="Override default chunk size."
-    )
+    chunk_words: Optional[int] = Field(default=None, gt=0, description="Override default chunk size.")
     chunk_overlap: Optional[int] = Field(
         default=None, ge=0, description="Override default chunk overlap."
     )
@@ -88,13 +69,12 @@ class RecordIdsRequest(QdrantApiModel):
 def upsert_record(
     payload: UpsertRequest,
     _auth: AuthContext = Depends(require_qdrant_auth),
-    deps=Depends(_get_clients),
+    resources: qe.QdrantResources = Depends(_resources),
 ):
-    qdrant, embed_model = deps
     try:
         point_ids = qe.upsert_vectors_by_record_id(
-            qdrant=qdrant,
-            embed_model=embed_model,
+            qdrant=resources.client,
+            embed_model=resources.model,
             record_id=payload.record_id,
             owner_user_id=payload.owner_user_id,
             is_public=payload.is_public,
@@ -104,7 +84,9 @@ def upsert_record(
             created_at=payload.created_at,
             modified_at=payload.modified_at,
             chunk_words=payload.chunk_words if payload.chunk_words is not None else qe.CHUNK_WORDS,
-            chunk_overlap=payload.chunk_overlap if payload.chunk_overlap is not None else qe.CHUNK_OVERLAP,
+            chunk_overlap=payload.chunk_overlap
+            if payload.chunk_overlap is not None
+            else qe.CHUNK_OVERLAP,
             collection=payload.collection,
         )
         logger.info(f"Upserted record {payload.record_id} to qdrant")
@@ -118,13 +100,12 @@ def upsert_record(
 def query_records(
     payload: QueryRequest,
     auth: AuthContext = Depends(require_qdrant_auth),
-    deps=Depends(_get_clients),
+    resources: qe.QdrantResources = Depends(_resources),
 ):
-    qdrant, embed_model = deps
     try:
         hits = qe.search_record_ids_by_similarity(
-            qdrant=qdrant,
-            embed_model=embed_model,
+            qdrant=resources.client,
+            embed_model=resources.model,
             user_id=auth.user_id,
             query_text=payload.query_text,
             limit=payload.limit,
@@ -175,12 +156,11 @@ def query_records(
 def delete_record(
     payload: DeleteRequest,
     _auth: AuthContext = Depends(require_qdrant_auth),
-    deps=Depends(_get_clients),
+    resources: qe.QdrantResources = Depends(_resources),
 ):
-    qdrant, _ = deps
     try:
         qe.delete_vectors_by_record_id(
-            qdrant=qdrant, record_id=payload.record_id, collection=payload.collection
+            qdrant=resources.client, record_id=payload.record_id, collection=payload.collection
         )
         logger.info(f"Deleted record {payload.record_id} from qdrant.")
     except Exception as exc:  # pragma: no cover - runtime surfacing
@@ -193,12 +173,11 @@ def delete_record(
 def record_exists(
     payload: ExistsRequest,
     _auth: AuthContext = Depends(require_qdrant_auth),
-    deps=Depends(_get_clients),
+    resources: qe.QdrantResources = Depends(_resources),
 ):
-    qdrant, _ = deps
     try:
         exists = qe.record_exists(
-            qdrant=qdrant, record_id=payload.record_id, collection=payload.collection
+            qdrant=resources.client, record_id=payload.record_id, collection=payload.collection
         )
     except Exception as exc:  # pragma: no cover - runtime surfacing
         raise HTTPException(status_code=500, detail=f"qdrant exists check failed: {exc}") from exc
@@ -209,12 +188,11 @@ def record_exists(
 def list_record_ids(
     payload: RecordIdsRequest,
     _auth: AuthContext = Depends(require_qdrant_auth),
-    deps=Depends(_get_clients),
+    resources: qe.QdrantResources = Depends(_resources),
 ):
-    qdrant, _ = deps
     try:
         record_ids = qe.list_record_ids(
-            qdrant=qdrant,
+            qdrant=resources.client,
             collection=payload.collection,
             page_size=payload.page_size,
         )

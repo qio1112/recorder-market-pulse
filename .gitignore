@@ -70,3 +70,6 @@ ENV/
 !/market_pulse/resources/searxng/settings.yml
 
 /.metals/
+
+# Temporary Market Pulse migration checklist
+/docs/*.tasks.md

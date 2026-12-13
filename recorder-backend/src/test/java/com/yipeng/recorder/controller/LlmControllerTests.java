@@ -14,6 +14,8 @@ import com.yipeng.recorder.service.UserService;
 import org.junit.jupiter.api.Test;
 
 import java.util.List;
+import java.util.Map;
+import org.springframework.mock.web.MockHttpServletResponse;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -34,8 +36,15 @@ class LlmControllerTests {
         UserService users = mock(UserService.class);
         when(users.findUserFromAuthentication()).thenReturn(new User());
 
-        assertThrows(ForbiddenException.class, () -> controller(users, mock(MarketPulseApiService.class),
-                mock(LlmRecordPersistenceService.class)).chat(chatRequest()));
+        var api = controller(users, mock(MarketPulseApiService.class), mock(LlmRecordPersistenceService.class));
+        assertThrows(ForbiddenException.class, () -> api.chat(chatRequest()));
+        assertThrows(ForbiddenException.class, () -> api.stream(chatRequest(), new MockHttpServletResponse()));
+        assertThrows(ForbiddenException.class, api::settings);
+        assertThrows(ForbiddenException.class, api::models);
+        assertThrows(ForbiddenException.class, () -> api.saveSettings(Map.of()));
+        assertThrows(ForbiddenException.class, () -> api.usage("month"));
+        assertThrows(ForbiddenException.class, () -> api.generateRecordLabels(new GenerateRecordLabelsRequest()));
+        assertThrows(ForbiddenException.class, () -> api.saveChatAsRecord(new SaveLlmChatRecordRequest()));
     }
 
     @Test
@@ -92,7 +101,7 @@ class LlmControllerTests {
 
     private LlmController controller(UserService users, MarketPulseApiService marketPulse,
                                      LlmRecordPersistenceService persistence) {
-        return new LlmController(users, marketPulse, persistence);
+        return new LlmController(users, marketPulse, persistence, null);
     }
 
     private LlmChatRequest chatRequest() {

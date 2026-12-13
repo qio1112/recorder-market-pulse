@@ -357,8 +357,6 @@ p {
 }
 
 .content-body {
-  max-height: min(52vh, 34rem);
-  overflow: auto;
   padding: 0.7rem;
   border: 1px solid #d9e2ec;
   border-radius: 4px;

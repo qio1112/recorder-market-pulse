@@ -1,4 +1,4 @@
-"""Reusable LangChain tool constructors for Recorder agents."""
+"""Authenticated, bounded record retrieval."""
 
 from __future__ import annotations
 
@@ -7,11 +7,11 @@ import re
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
-from langchain_core.tools import StructuredTool
+from pydantic import BaseModel
 
 from main.llm import qdrant_embeddings as qe
-from main.llm.schemas import SearchRecordsInput
-
+from main.llm.runtime.contracts import Tool
+from main.llm.schemas import RecordChunk, SearchRecordsInput
 
 DEFAULT_THRESHOLD = 0.45
 OLD_RECORD_HIGH_SCORE = 0.72
@@ -35,9 +35,8 @@ def _parse_datetime(value: Any) -> datetime | None:
 
 
 class QdrantRecordSearch:
-    def __init__(self, qdrant, embed_model, *, collection: str = qe.COLLECTION):
-        self.qdrant = qdrant
-        self.embed_model = embed_model
+    def __init__(self, resources: qe.QdrantResources, *, collection: str = qe.COLLECTION):
+        self.resources = resources
         self.collection = collection
 
     def search(self, *, user_id: str, queries: list[str], limit: int) -> dict[str, Any]:
@@ -62,8 +61,8 @@ class QdrantRecordSearch:
 
     def _search_one(self, user_id: str, query: str, limit: int) -> list[dict[str, Any]]:
         hits = qe.search_record_ids_by_similarity(
-            qdrant=self.qdrant,
-            embed_model=self.embed_model,
+            qdrant=self.resources.client,
+            embed_model=self.resources.model,
             user_id=user_id,
             query_text=query,
             limit=max(limit * 2, limit),
@@ -96,16 +95,23 @@ class QdrantRecordSearch:
         return records[:limit]
 
 
-def create_qdrant_search_tool(*, user_id: str, search: QdrantRecordSearch) -> StructuredTool:
-    call_count = 0
+class RecordSearchUnavailable(RuntimeError):
+    pass
 
-    async def search_records(queries: list[str], limit: int = 10) -> dict[str, Any]:
-        """Search Recorder semantically for bounded record excerpts relevant to 1-5 queries."""
-        nonlocal call_count
-        if call_count:
-            return {"error": "search_records may be called only once per request"}
-        call_count += 1
-        result = await asyncio.to_thread(search.search, user_id=user_id, queries=queries, limit=limit)
+
+class RecordResults(BaseModel):
+    queries: list[str]
+    records: list[RecordChunk]
+
+
+def create_qdrant_search_tool(*, user_id: str, search: QdrantRecordSearch) -> Tool:
+    async def search_records(args: SearchRecordsInput) -> RecordResults:
+        try:
+            result = await asyncio.to_thread(
+                search.search, user_id=user_id, queries=args.queries, limit=args.limit
+            )
+        except Exception as exc:
+            raise RecordSearchUnavailable("Record search unavailable") from exc
         total_chars = 0
         bounded = []
         for record in result["records"]:
@@ -115,14 +121,12 @@ def create_qdrant_search_tool(*, user_id: str, search: QdrantRecordSearch) -> St
             bounded.append(record)
             total_chars += size
         result["records"] = bounded
-        return result
+        return RecordResults.model_validate(result)
 
-    return StructuredTool.from_function(
-        coroutine=search_records,
-        name="search_records",
-        description=(
-            "Search Recorder records semantically. Use one call with 1-5 concise queries and "
-            "cite returned record_id values in the final answer."
-        ),
-        args_schema=SearchRecordsInput,
+    return Tool(
+        "search_records",
+        "Search Recorder once with 1-5 focused queries. Cite returned record_id values.",
+        SearchRecordsInput,
+        search_records,
+        private=True,
     )

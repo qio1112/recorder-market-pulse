@@ -22,7 +22,7 @@ public class CombineExpiredOptionParquetJobHandler implements JobHandler {
     @Override
     public JobResult run(JobContext context) {
         String timeName = getStringParam(context, "timeName", "manual");
-        cronService.combineExpiredOptionParquetFilesJob(timeName);
+        cronService.combineExpiredOptionParquetFilesJob(timeName, context.symbols("option"));
         return JobResult.of("Expired option parquet combine job completed.", Map.of("timeName", timeName));
     }
 

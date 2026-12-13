@@ -13,6 +13,8 @@ import com.yipeng.recorder.utils.JobStatus;
 import com.yipeng.recorder.utils.JobTriggerType;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.junit.jupiter.MockitoExtension;
 import org.springframework.test.util.ReflectionTestUtils;
 
@@ -127,19 +129,23 @@ class JobExecutionServiceTests {
         verify(jobExecutionRepository, never()).save(any(JobExecution.class));
     }
 
-    @Test
-    void retryExecutionIsCreatedWithQueuedStatus() {
+    @ParameterizedTest
+    @ValueSource(strings = {JobType.STOCK_AFTER_CLOSE_REFRESH, JobType.MARKET_NEWS_SUMMARY_RECORD})
+    void retryExecutionIsCreatedWithQueuedStatus(String jobType) throws Exception {
         SendEmailService sendEmailService = mock(SendEmailService.class);
         JobExecutionRepository jobExecutionRepository = mock(JobExecutionRepository.class);
         JobDispatcher jobDispatcher = mock(JobDispatcher.class);
         JobExecutionService service = createService(jobExecutionRepository, sendEmailService, jobDispatcher);
         ScheduledJobConfig config = new ScheduledJobConfig();
-        config.setJobKey("stock-after-close-refresh-2100");
-        config.setJobType(JobType.STOCK_AFTER_CLOSE_REFRESH);
+        config.setJobKey("test-job");
+        config.setJobType(jobType);
         config.setRetryCount(1);
         config.setParametersJson("{\"timeName\":\"21:00\"}");
 
-        JobExecution firstAttempt = failedExecution(JobType.STOCK_AFTER_CLOSE_REFRESH);
+        JobExecution firstAttempt = failedExecution(jobType);
+        firstAttempt.setParametersJson("""
+                {"timeName":"21:00","runSymbols":{"option":["SPY"],"stock":["AMD"],"news":["AMD"]}}
+                """);
         firstAttempt.setJobConfig(config);
         firstAttempt.setMaxAttempts(2);
         Map<Long, JobExecution> executions = new HashMap<>();
@@ -162,9 +168,20 @@ class JobExecutionServiceTests {
         });
         when(jobDispatcher.dispatch(any())).thenReturn(JobResult.of("retry succeeded", Map.of()));
 
-        service.markFailureWithRetry(100L, new RuntimeException("transient stock update failure"), null);
+        boolean news = JobType.MARKET_NEWS_SUMMARY_RECORD.equals(jobType);
+        RuntimeException failure = news
+                ? new JobCheckException("partial failure", Map.of("newsPlan", Map.of("completed", Map.of("AMD", 42))))
+                : new RuntimeException("transient stock update failure");
+        service.markFailureWithRetry(100L, failure, null);
 
         JobExecution retry = executions.get(200L);
+        var params = new ObjectMapper().readTree(retry.getParametersJson());
+        org.junit.jupiter.api.Assertions.assertEquals("21:00", params.get("timeName").asText());
+        org.junit.jupiter.api.Assertions.assertEquals("AMD", params.at("/runSymbols/stock/0").asText());
+        org.junit.jupiter.api.Assertions.assertEquals(news, params.has("newsPlan"));
+        if (news) {
+            org.junit.jupiter.api.Assertions.assertEquals(42, params.at("/newsPlan/completed/AMD").asInt());
+        }
         org.junit.jupiter.api.Assertions.assertTrue(savedQueuedRetry.get());
         org.junit.jupiter.api.Assertions.assertEquals(JobStatus.SUCCESS, retry.getStatus());
     }

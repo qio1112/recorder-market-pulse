@@ -19,7 +19,7 @@ market_pulse/
 │   ├── symbols/      tracked stock/news/option symbol files
 │   └── searxng/      bind-mounted SearXNG settings.yml
 ├── tests/            pytest coverage for APIs, providers, agents, tools, and data sources
-├── requirements.txt  pinned Python runtime/test dependencies
+├── requirements.txt  Python runtime and test dependencies
 └── Dockerfile
 ```
 
@@ -32,117 +32,86 @@ There is intentionally no `main/ml` or `main/news` package. Qdrant embeddings li
 | Router | Main endpoints | Purpose |
 | --- | --- | --- |
 | `stock_api.py` | `/health`, `/stock-symbols`, `/stock-daily-history`, `/most-recent-trade-date`, `/update-stock-data`, `/fear-greed-index` | Process health and stock-data operations |
+| `symbol_api.py` | `GET` and `PUT /admin/job-symbols/{job_type}` | Read and edit allowlisted symbol files for an admin with the `symbols` scope |
 | `option_api.py` | `/options/**` | Option symbols, expiries, history, and parquet tasks |
 | `qdrant_api.py` | `/qdrant/upsert`, `/query`, `/delete`, `/exists`, `/record-ids` | Protected vector operations |
-| `llm_api.py` | `/llm/chat`, `/record-labels`, `/chat-record`, `/health` | Typed LLM workflows and provider health |
-| `news_api.py` | `/news/stock-summary` | Typed per-symbol news agent workflow |
+| `llm_api.py` | Under `/llm` use `/chat`, `/chat/stream`, `/record-labels`, `/chat-record`, `/health`, `/models`, `/usage` | Typed LLM workflows and provider health |
+| `news_api.py` | `/news/symbols`, `/news/stock-summary` | Instrument-aware news retrieval and summarization |
 
-`/health` only shows that FastAPI is running. `/llm/health` invokes each configured model provider and reports availability plus the selected provider/model.
+`/health` only shows that FastAPI is running. All `/llm` endpoints and stock-news endpoints require a signed admin token with the `llm` scope. `/llm/health` probes all configured models by default. Pass `?model=<catalog ID>` to test one.
 
 Spring Boot uses `GET /fear-greed-index?update_file=false` to retrieve the CNN score and trading date for database persistence. The scheduled captures also pass `current=true` to select the headline score and its observation timestamp.
 
-## LLM Package
+## LLM services
 
-### `schemas.py`
+FastAPI builds one registry per process during the application lifespan and closes its model clients at shutdown. `main/llm/registry.py` wires shared dependencies and applies deadlines. Services implement the same async `run(request, context)` contract. The verified identity, local date, trace ID, tool history and budgets are request-scoped.
 
-Pydantic models are the source of truth for LLM endpoint and tool contracts. Models forbid extra fields and use aliases where Spring/Vue use camelCase. Important contracts include:
+Each package under `main/llm/services/` contains `config.py`, `prompts.py`, `schemas.py`, `service.py` and an export in `__init__.py`. Public Pydantic contracts remain in `main/llm/schemas.py`. Preserve aliases and required defaults, especially the non-null `includeRelatedRecords` flag. The [module guide](../market_pulse/README.md) describes registration and verification.
 
-- chat messages, request, reply, tool usage, provider, and model;
-- normalized record labels;
-- chat-record draft with title, summary, labels, and source;
-- bounded Qdrant search input and record chunks;
-- stock-news request, per-symbol structured output, articles, and response;
-- provider health diagnostics.
+| Package | Behavior |
+| --- | --- |
+| `chat` | Direct replies or a bounded model and tool loop. Returns the answer, actual tool usage, provider and model |
+| `record_labels` | Direct structured output, then uppercase normalization, deduplication and generic label removal |
+| `chat_record` | Summary-only draft using non-system messages with the beginning and end retained on truncation |
+| `stock_news` | Resolve instruments, search and filter in Python, then generate an evidence-backed summary |
+| `health` | Probe all enabled models or one selected model for a structured OK response |
 
-Keep fields non-nullable when the workflow requires a value. Callers must serialize defaults instead of sending `null`.
+### Response detail
 
-### `providers.py`
+Both chat modes lead with the answer. Simple questions can get a short response. Analysis should keep the supporting figures, assumptions, trade-offs and meaningful uncertainty. Comparisons can use Markdown tables. Chat-to-record drafts retain decisions, rationale, references and open questions from the available transcript, with Markdown where it helps. Long transcripts still retain only the opening and latest exchanges within the 10,000-character limit.
 
-This is the only provider-selection implementation. `ProviderRunner` attempts providers in order and returns both the workflow value and the provider/model used.
+Label generation favors specific entities, events and multiword concepts within the existing format limits. Health probes return only the expected JSON object.
 
-1. Primary LM Studio: existing `LLM_*` environment values with `resources/config/llm.yaml` defaults.
-2. OpenAI: `OPENAI_API_KEY`, `OPENAI_LLM_MODEL`, `OPENAI_LLM_BASE_URL`, and related timeout/temperature values.
-3. Fallback LM Studio: `LLM_FALLBACK_*` values.
+### Runtime and providers
 
-Inside Docker, only `localhost` and `127.0.0.1` LM Studio URLs are rewritten to `host.docker.internal`. LAN URLs remain unchanged. A local model configured as `local-model` is resolved from the provider's `/models` endpoint.
+- `runtime/contracts.py` defines the service, model client and tool contracts. `runtime/client.py` reuses async OpenAI-compatible clients with SDK retries disabled.
+- `providers.py` defines primary and backup LM Studio plus GPT-6 Luna and GPT-6.2 Sol. `runtime/routing.py` resolves per-request catalog IDs and fallback rules. The `local-model` placeholder resolves via the provider's `/models` endpoint. Docker maps loopback LM Studio URLs to `host.docker.internal` and keeps LAN URLs intact.
+- `runtime/generation.py` retries an eligible model turn on unavailability. A session keeps completed tool results. After a private tool runs, failure ends that session to avoid moving private results between providers.
+- `runtime/agent.py` validates arguments, matches tool call IDs, applies per-tool and overall budgets, and records successful executions. Structured services call the model directly and validate outputs with Pydantic.
+- Health probes have a 9.6-second overall deadline to fit the Spring default 10-second read timeout. Local probes run serially to avoid model-loading contention. A slow provider may time out while another succeeds. Process and model health checks do not test search.
 
-### `agent_factory.py`
+Record labels have a 250-second workflow deadline. Each provider attempt gets up to 60 seconds total for model discovery and generation. A stalled attempt advances to the next configured provider. The workflow allows time for three providers and one correction. Other services keep their existing provider timeouts.
 
-`AgentFactory` is the shared construction path for every workflow:
+### Transport and usage
 
-- creates LangChain agents with `create_agent`;
-- attaches reusable LangChain/MCP tools;
-- requests structured output using a Pydantic model and `ToolStrategy`;
-- invokes agents asynchronously with `ainvoke`;
-- executes the operation through `ProviderRunner`.
+`GET /llm/models` checks local `/models` with a 2.5-second timeout. OpenAI availability indicates a configured key. Access to a particular cloud model requires a successful call. Chat Completions serves local models. OpenAI Responses uses `store=false` and carries encrypted reasoning items across tool calls in the current request. Search continues through SearXNG MCP and Qdrant.
 
-Do not add workflow-specific provider loops or alternate agent construction paths.
+`POST /llm/chat/stream` emits newline-delimited JSON with `delta`, `tool`, `reset`, `buffered`, `done` and `error` events. Empty lines keep idle connections active. If local streaming is unsupported, the request switches to ordinary generation on the selected model. The `done` response is authoritative.
 
-### `workflows.py`
+`runtime/usage.py` creates `resources/llm_usage.sqlite3` in the writable mounted directory. It records service, day, requested and actual models, provider, outcome, elapsed time, fallback, token counts and estimated cost. It stores no messages, tool inputs, replies or user IDs. `APP_TIMEZONE` defaults to `America/New_York`. Update `OPENAI_RATES` in `providers.py` when [standard prices](https://developers.openai.com/api/docs/pricing) change. Existing rows keep the estimate at call time. See [admin reporting](scheduling-and-admin.md#llm-model-settings-and-cost).
 
-`LlmWorkflowService` coordinates the supported use cases:
+### Chat tools
 
-- `chat`: adds today's local date to the system prompt, attaches public web search, and conditionally attaches private Qdrant search.
-- `generate_labels`: returns normalized uppercase labels with generic labels removed.
-- `create_chat_record_draft`: returns a structured summary-only record draft; it does not persist anything.
-- `summarize_stock_news`: creates one agent task per symbol and returns typed summaries/articles.
+Record search requires a verified admin and either explicit record or personal-history intent in the latest message or a legacy override. The Vue page no longer sends mode selections. `tools/record_search.py` binds the token user ID, limits search to one call with 1–5 queries and up to ten results, deduplicates excerpts and favors recent matches. Excerpts are capped at 850 characters each and 9,000 total.
 
-Stock-news symbols are processed concurrently with an `asyncio.Semaphore`. Effective concurrency is the lower of request `max_workers` and `STOCK_NEWS_MAX_CONCURRENT_AGENTS`; both are capped at 4.
+`tools/web_search.py` uses the MCP SDK with authenticated streamable HTTP. It caches the discovered input properties for `searxng_web_search` only, opens a fresh session per search, and parses JSON or formatted text. A direct reply does not require MCP discovery. Public retrieval precedes private retrieval for mixed questions. The chat service checks bracketed numeric record IDs and URLs against retrieved results.
 
-### `prompts.py`
+Chat checks for usable results after each batch of tool calls. If a search yields no usable sources, the service returns a no-results message before another model turn. Answers using web search must cite a retrieved URL. Answers using record search must cite a retrieved record ID. Mixed answers require both. An invalid answer gets one correction attempt before the service reports that it could not verify the answer.
 
-All application LLM prompts live here. Java and Vue must not contain workflow prompts or provider instructions. The chat prompt distinguishes:
+### Tracked symbol files
 
-- explicit Recorder/personal-history requests → Qdrant tool;
-- objective public facts or current news → SearXNG tool;
-- combined questions → both tools when needed.
+`main/api/symbol_api.py` maps job types to files in the mounted `resources/symbols` directory. Reads return each file's symbol list and SHA-256 digest. The editor submits the original list, version, proposed list and selection. Market Pulse verifies every file under a shared advisory lock before replacing changed files with staged files in the same directory. The service needs write access to this directory. A stale edit returns 409 and a difference summary. See [manual data updates](scheduling-and-admin.md#manual-data-updates) for the file mappings.
 
-### `tools.py`
+`POST /options/combine-expired-parquet` requires a scoped admin token and a nonempty JSON list of symbols. The scheduled GET retains its all-folder scan.
 
-The Qdrant tool:
+### Stock news
 
-- accepts 1–5 concise queries and at most 10 results;
-- uses the authenticated token identity for ACL filtering;
-- allows only one call per chat request;
-- merges and deduplicates chunks;
-- prefers recent records while permitting historical queries and strong older matches;
-- bounds individual chunks and total context;
-- returns record ids for citations such as `[48]`.
+1. Authenticated `GET /news/symbols` returns the normalized, deduplicated symbols from `resources/symbols/news_symbols.txt`. Spring sends groups of three to `POST /news/stock-summary`. The POST still supports an empty body object for the whole list. Optional `reporting_date` fixes the local calendar date across requests and retries that cross midnight.
+2. `main/data_source/instrument_profile.py` verifies the symbol against yfinance metadata. Company queries use a name and industry. The relevance check preserves verified legal and domain names such as Wix.com Ltd. and Wix.com while excluding a bare ticker match such as WIX. ETF queries use a benchmark, debt maturity, fund category or representative holdings. For example, SPY can resolve to the S&P 500 and QQQ to the Nasdaq-100 from their fund metadata.
+3. Cache up to 512 profiles per process. Equity profiles expire after 24 hours and ETF profiles after six hours. On incomplete metadata, one separate MCP lookup can verify an exact Nasdaq or NYSE listing. An ambiguous identity yields an explicit zero-article result. The entire batch fails if no identity is verified.
+4. Search for daily news and reuse matching searches within the batch. If the day filter supplies too few matches, request a larger candidate set using the shorter company or benchmark name. Some engines reset their day filter at UTC midnight. Both passes use the same local calendar date in `APP_TIMEZONE` (default `America/New_York`). Parse publication timestamps and relative ages from MCP metadata. Exclude undated and future articles and those outside the reporting date. Prefer newer articles and deduplicate links and headlines.
+5. Ask for one paragraph and source ID per distinct event in a single structured response per symbol. Aim for two to four sentences when the headline and snippet support them. Keep exact figures, timing, comparisons and attribution. A sparse source can yield one sentence. The job does not download article bodies. Reject company profiles and prior-session recaps. Validate IDs and attach the original links from search results. A symbol without verified daily news gets a dated notice and zero references. The response sets `instrument_resolved` to false when identification failed so Spring can distinguish an unresolved instrument from a verified empty result. A failed search or exhausted generation fails its group.
+6. Each article retains the search snippet in `summary` and carries its generated paragraph in `news_summary`. The symbol-level `summary` joins these paragraphs for existing API clients. The response preserves input order and reports the first generated provider and model. Spring saves each group as soon as it completes.
 
-### `mcp_search.py`
-
-`SearxngMcpSearch` connects through HTTP to `SEARXNG_MCP_URL`, supplies the bearer token from `SEARXNG_MCP_AUTH_TOKEN`, caches the MCP client/tools, and exposes only `searxng_web_search` to agents.
-
-The transport belongs here, outside workflow code. SearXNG and its MCP adapter are internal Compose services; no host port is required.
-
-### `security.py`
-
-Protected LLM/news and Qdrant endpoints validate the short-lived token issued by Spring Boot. Validation checks signature, expiry, issuer, audience, and required scope. Qdrant search takes the user id only from the validated `AuthContext`.
-
-## Chat Tool Selection
-
-Public web search is available for normal chat. Private record search is attached only when:
-
-- the authenticated caller is an admin; and
-- the latest message explicitly mentions records/Recorder, or combines a personal reference with a personal-record topic such as trades, positions, notes, history, decisions, or preferences.
-
-General opinions, recommendations, explanations, and company/market questions should not trigger Qdrant. Legacy `chatMode` and `includeRelatedRecords` fields remain accepted for API compatibility but the Vue page no longer exposes a mode control.
-
-## News Summary Workflow
-
-`POST /news/stock-summary` uses the LangChain news agent, not `yf.Ticker(...).news`:
-
-1. Resolve requested symbols or `resources/symbols/news_symbols.txt`.
-2. Start one bounded agent task per symbol.
-3. Require one SearXNG MCP search for that symbol.
-4. Generate a structured summary and the articles actually used.
-5. Return provider/model metadata and all per-symbol results to Spring Boot.
-
-The yfinance news functions remain available in `main/data_source/stock_news.py` but are not a fallback for this workflow.
+The retained Yahoo news helper in `main/data_source/stock_news.py` is outside the active news pipeline.
 
 ## Qdrant
 
 `main/llm/qdrant_embeddings.py` owns client/model initialization, collection creation, chunking, vector upsert/delete, ACL-filtered similarity search, existence checks, and record-id listing.
+
+Compose pins Qdrant `v1.18.3` with Python client `1.18.0`. The existing `records_chunks` collection uses 1,024-dimensional normalized float32 vectors with cosine distance. The encoder stays on `BAAI/bge-m3` revision `5617a9f61b028005a4858fdac845db406aefb181` with 60-word chunks and a 10-word overlap by default. A dimension or distance mismatch fails before an upsert can delete existing chunks. Changing encoders requires a separate migration even if dimensions match.
+
+The mounted `resources/models/sentence_transformers` directory persists the Hugging Face cache. A complete pinned snapshot loads locally without a Hub check. An empty cache requires network access for the initial download. Docker warms the encoder in the background by default. Searches, upserts and the chat search tool share one encoder per application process. The Qdrant client initializes separately so existence checks, ID listing and deletion can run during warm-up. A failed warm-up is logged and the next embedding request can retry.
 
 Each vector payload includes record id, owner id, public status, title/date metadata, and chunk text. Upserts replace all vectors for the record so content and privacy changes are reflected together.
 
@@ -153,23 +122,24 @@ Direct `/qdrant/query` calls and the chat `search_records` tool both filter to p
 Important environment groups:
 
 - `LLM_*`: primary LM Studio.
-- `OPENAI_*`: second provider, including the real uncommitted `OPENAI_API_KEY`.
-- `LLM_FALLBACK_*`: third provider.
+- `OPENAI_API_KEY` enables both cloud choices. `OPENAI_LLM_BASE_URL` and `OPENAI_LLM_TIMEOUT_SECONDS` control transport.
+- `LLM_FALLBACK_*` configures backup LM Studio.
 - `MARKET_PULSE_AUTH_SECRET`, `MARKET_PULSE_AUTH_TTL_SECONDS`: service authentication.
 - `SEARXNG_SECRET`, `SEARXNG_MCP_URL`, `SEARXNG_MCP_AUTH_TOKEN`, `SEARXNG_MCP_RATE_INIT_MAX`: search services.
-- `STOCK_NEWS_MAX_CONCURRENT_AGENTS`: news agent concurrency, maximum 4.
-- Qdrant host/port/collection and embedding-model settings.
+- `STOCK_NEWS_MAX_CONCURRENT_AGENTS` bounds symbol processing at four. `STOCK_NEWS_MAX_CONCURRENT_GENERATIONS` bounds news inference across batches per process, default two and maximum four.
+- `LLM_STRUCTURED_MODE` and `LLM_FALLBACK_STRUCTURED_MODE` select `json_schema` or `prompt` for local structured output.
+- `MARKET_PULSE_WARM_EMBEDDINGS` controls [background loading](../market_pulse/README.md#container-startup). The internal Qdrant URL, collection and encoder revision are defined in `main/llm/qdrant_embeddings.py`.
 
 When adding a Python dependency, update `market_pulse/requirements.txt` in the same change.
 
 ## Where to Change Things
 
 - Add an endpoint: `main/api` plus a Pydantic contract.
-- Add an LLM workflow: `main/llm/workflows.py`, with prompts/schemas/tools kept in their dedicated modules.
-- Add a provider: `main/llm/providers.py`; preserve one ordered runner.
-- Change chat search decisions: `workflows.py` routing predicates and `prompts.py`, with focused tests.
-- Change SearXNG transport/auth: `main/llm/mcp_search.py` and Compose/env configuration.
-- Change record embedding/search: `main/llm/qdrant_embeddings.py` and `main/llm/tools.py`.
+- Add an LLM workflow in `main/llm/services/` and register it in `main/llm/registry.py`.
+- Change provider settings in `main/llm/providers.py` and transport behavior in `runtime/client.py`.
+- Change chat search decisions in `services/chat/routing.py` and `services/chat/service.py`.
+- Change MCP transport in `tools/web_search.py` and record search in `tools/record_search.py`.
+- Change news retrieval in `services/stock_news/retrieval.py` and instrument resolution in `main/data_source/instrument_profile.py`.
 - Change market/option acquisition: `main/data_source` or `main/tasks`.
 
 Tests are under `market_pulse/tests` and should cover schema validation, provider ordering, tool routing/bounds, token scopes, and workflow structured outputs.

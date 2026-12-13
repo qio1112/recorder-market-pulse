@@ -27,8 +27,8 @@ public class StockAfterCloseRefreshJobHandler implements JobHandler {
     @Override
     public JobResult run(JobContext context) {
         String timeName = getStringParam(context, "timeName", "manual");
-        CronService.StockJobResult optionResult = cronService.updateStockOptionDataJob(timeName);
-        CronService.StockJobResult historyResult = cronService.updateStockDailyHistory(timeName);
+        CronService.StockJobResult optionResult = cronService.updateStockOptionDataJob(timeName, context.symbols("option"));
+        CronService.StockJobResult historyResult = cronService.updateStockDailyHistory(timeName, context.symbols("stock"));
         List<CronService.StockJobResult> emailResults = new ArrayList<>(List.of(optionResult, historyResult));
         Map<String, Object> details = new LinkedHashMap<>();
         details.put("timeName", timeName);

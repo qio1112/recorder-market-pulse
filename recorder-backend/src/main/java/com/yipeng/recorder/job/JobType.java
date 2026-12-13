@@ -21,6 +21,15 @@ public final class JobType {
     public static final String QDRANT_CONSISTENCY_CHECK = "QDRANT_CONSISTENCY_CHECK";
     public static final String QDRANT_DATAFIX = "QDRANT_DATAFIX";
 
+    private static final Set<String> SYMBOL_JOBS = Set.of(
+            STOCK_OPTION_DATA_UPDATE, STOCK_DAILY_HISTORY_UPDATE, STOCK_AFTER_CLOSE_REFRESH,
+            MARKET_NEWS_SUMMARY_RECORD, COMBINE_EXPIRED_OPTION_PARQUET
+    );
+
+    public static boolean usesSymbolFiles(String jobType) {
+        return SYMBOL_JOBS.contains(jobType);
+    }
+
     private static final Set<String> STATUS_CHECK_TYPES = Set.of(
             MARKET_PULSE_HEALTH_CHECK,
             LLM_HEALTH_CHECK,

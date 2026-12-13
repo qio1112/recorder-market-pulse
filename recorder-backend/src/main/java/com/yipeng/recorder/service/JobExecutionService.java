@@ -96,6 +96,18 @@ public class JobExecutionService {
     }
 
     @Transactional
+    public JobExecution queueSymbolRun(ScheduledJobConfig config, User admin, Map<String, List<String>> selected) {
+        Map<String, Object> parameters = parseParameters(config.getParametersJson());
+        parameters.put("runSymbols", selected);
+        try {
+            return createQueuedExecution(config, JobTriggerType.MANUAL, admin,
+                    objectMapper.writeValueAsString(parameters), null);
+        } catch (JsonProcessingException e) {
+            throw new InvalidRequestException("Cannot save the symbol selection.");
+        }
+    }
+
+    @Transactional
     public JobExecution createQueuedExecution(ScheduledJobConfig config, JobTriggerType triggerType, User triggeredBy) {
         return createQueuedExecution(config, triggerType, triggeredBy, config.getParametersJson(), null);
     }
@@ -294,6 +306,16 @@ public class JobExecutionService {
             retry.setAttempt(execution.getAttempt() + 1);
             retry.setMaxAttempts(execution.getMaxAttempts());
             retry.setIdempotencyKey(execution.getIdempotencyKey());
+            // A manual data job must keep its original selection even if a shared file changes.
+            if (JobType.usesSymbolFiles(execution.getJobType())) {
+                retry.setParametersJson(execution.getParametersJson());
+            }
+            if (JobType.MARKET_NEWS_SUMMARY_RECORD.equals(execution.getJobType())
+                    && e instanceof JobCheckException failure && failure.getDetails().containsKey("newsPlan")) {
+                Map<String, Object> parameters = parseParameters(execution.getParametersJson());
+                parameters.put("newsPlan", failure.getDetails().get("newsPlan"));
+                retry.setParametersJson(writeJson(parameters));
+            }
             retry.setRetryStatusSummary("Retry attempt %d of %d created after execution %d failed.".formatted(
                     retry.getAttempt(),
                     retry.getMaxAttempts(),

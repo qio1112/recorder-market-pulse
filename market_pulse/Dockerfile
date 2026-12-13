@@ -7,7 +7,8 @@ ENV TZ=${APP_TIMEZONE}
 
 # Prevent Python from writing pyc files and buffer logs
 ENV PYTHONDONTWRITEBYTECODE=1 \
-    PYTHONUNBUFFERED=1
+    PYTHONUNBUFFERED=1 \
+    MARKET_PULSE_WARM_EMBEDDINGS=true
 
 WORKDIR /app/market_pulse
 
@@ -16,7 +17,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     build-essential \
     && rm -rf /var/lib/apt/lists/*
 
-# Install Python dependencies first to leverage Docker layer caching
+# The entrypoint installs into the mounted environment and checks yfinance at every start.
 COPY requirements.txt .
 
 # Copy the application code

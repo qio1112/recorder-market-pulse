@@ -2,6 +2,10 @@
   <section class="llm-chat workspace-page workspace-panel">
     <header class="page-header workspace-header">
       <h1>LLM Chat</h1>
+      <select v-if="models.length" v-model="model" aria-label="Chat model" :disabled="busy">
+        <option disabled value="">Select a model</option>
+        <option v-for="m in models" :key="m.id" :value="m.id">{{ modelLabel(m) }}</option>
+      </select>
       <div class="header-actions">
         <label class="mode-toggle" title="Show record-agent tool usage details above LLM answers.">
           <input
@@ -16,7 +20,8 @@
           v-if="!noConnection && !isChecking"
           type="button"
           class="text-button"
-          :disabled="isSavingRecord || !visibleMessages.length"
+          :disabled="busy || lastRole !== 'assistant'"
+          title="Uses the Chat to record model and fallback configured in Admin Tools"
           @click="saveChatRecord"
         >
           {{ isSavingRecord ? 'Adding...' : 'Add Chat As Record' }}
@@ -24,7 +29,7 @@
         <button
           type="button"
           class="icon-button"
-          title="Start new chat"
+          :disabled="busy" title="Start new chat"
           aria-label="Start new chat"
           @click="refreshChatHistory"
         >
@@ -50,14 +55,15 @@
     </div>
 
     <div v-else-if="noConnection && !visibleMessages.length" class="connection-empty">
-      No LLM connection
+      No models available. <button @click="checkConnection">Refresh</button>
     </div>
 
     <template v-else>
       <p v-if="noConnection" class="connection-banner">
-        {{ connectionBannerText }}
+        No models available. <button @click="checkConnection">Refresh</button>
       </p>
-      <div class="conversation" ref="conversation">
+      <div class="conversation" ref="conversation" @scroll="trackScroll">
+        <p class="hint" v-if="!visibleMessages.length">Ask a question, search your records or look up recent news.</p>
         <div
           v-for="(message, index) in visibleMessages"
           :key="index"
@@ -91,6 +97,8 @@
             </div>
           </div>
           <formatted-text class="content" :text="message.content" />
+          <button v-if="message.role === 'assistant'" type="button" class="inline-action"
+                  @click="copyReply(message)">{{ copied === message ? 'Copied' : 'Copy' }}</button>
         </div>
         <div
           v-if="isSending"
@@ -102,8 +110,9 @@
           <div class="message-meta">
             <span class="role">LLM</span>
           </div>
-          <div class="reply-waiting">
-            <span>Thinking</span>
+          <formatted-text v-if="partial" class="content" :text="partial" preview />
+          <div v-else class="reply-waiting">
+            <span>{{ activity }}</span>
             <span class="typing-dots" aria-hidden="true">
               <i></i><i></i><i></i>
             </span>
@@ -111,15 +120,20 @@
         </div>
       </div>
 
+      <div class="chat-options">
+        <span class="hint">{{ !model ? 'Select a model to continue.' : localChat ? 'Local chat' : 'OpenAI receives the conversation when you send.' }}</span>
+        <button v-if="lastRole && !isSending" class="inline-action" type="button" :disabled="!canSend" @click="retry">
+          {{ lastRole === 'user' ? 'Retry' : 'Regenerate' }}
+        </button>
+      </div>
       <form class="composer" @submit.prevent="sendMessage">
         <textarea
-          v-model.trim="draft"
-          rows="4"
-          :disabled="isSending"
-          placeholder="Ask the local LLM..."
-          @keydown.enter.exact.prevent="sendMessage"
+          ref="input" v-model="draft" rows="3" aria-label="Message"
+          placeholder="Message · Shift + Enter for a new line"
+          @keydown.enter.exact="enter"
         ></textarea>
-        <base-button class="send-button" mode="primary" :disabled="isSending || !draft">
+        <button v-if="isSending" type="button" class="text-button" @click="controller.abort()">Stop</button>
+        <base-button v-else class="send-button" mode="primary" :disabled="!canSend || !draft.trim()">
           <span>Send</span>
           <svg viewBox="0 0 24 24" aria-hidden="true">
             <path d="m4 4 17 8-17 8 4-8-4-8Z" />
@@ -132,13 +146,13 @@
 </template>
 
 <script>
-import { saveLlmChatAsRecord, sendLlmChat } from '../api/LlmService.js'
+import { saveLlmChatAsRecord, getModels, modelLabel, streamChat } from '../api/LlmService.js'
 import { parseJwtInfo } from '../api/UserService.js'
 import FormattedText from '../components/ui/FormattedText.vue'
 
 const SYSTEM_MESSAGE = {
   role: 'system',
-  content: 'You are a concise assistant for the Recorder admin user.'
+  content: 'You help the Recorder admin. Match the level of detail to the question.'
 }
 const CHAT_HISTORY_STORAGE_KEY = 'recorder.llmChat.messages'
 const CHAT_TOOL_USAGE_STORAGE_KEY = 'recorder.llmChat.showToolUsageInfo'
@@ -150,6 +164,15 @@ export default {
     return {
       messages: [SYSTEM_MESSAGE],
       draft: '',
+      models: [],
+      model: '',
+      partial: '',
+      pendingText: '',
+      previewTimer: null,
+      activity: '',
+      controller: null,
+      copied: null,
+      follow: true,
       isChecking: true,
       isSending: false,
       isSavingRecord: false,
@@ -163,9 +186,14 @@ export default {
     visibleMessages() {
       return this.messages.filter((message) => message.role !== 'system');
     },
-    connectionBannerText() {
-      return this.recordMessage || 'LLM connection failed. Your chat history is kept; send again after the model is reachable.';
-    }
+    busy() { return this.isSending || this.isSavingRecord || this.isChecking; },
+    lastRole() { return this.visibleMessages.at(-1)?.role; },
+    canSend() { return !this.busy && !!this.model; },
+    localChat() { return this.models.find(m => m.id === this.model)?.local; }
+  },
+  beforeUnmount() {
+    this.controller?.abort();
+    this.resetPreview();
   },
   mounted() {
     this.loadToolUsagePreference();
@@ -173,6 +201,17 @@ export default {
     this.checkConnection();
   },
   methods: {
+    modelLabel,
+    async copyReply(message) {
+      try {
+        await navigator.clipboard.writeText(message.content);
+        this.copied = message;
+        setTimeout(() => { if (this.copied === message) this.copied = null; }, 1800);
+      } catch {
+        this.recordMessage = 'Clipboard unavailable. Select the text to copy it.';
+        this.recordMessageIsError = true;
+      }
+    },
     loadToolUsagePreference() {
       this.showToolUsageInfo = localStorage.getItem(CHAT_TOOL_USAGE_STORAGE_KEY) === 'true';
     },
@@ -221,6 +260,7 @@ export default {
     refreshChatHistory() {
       this.clearStoredChatHistory();
       this.draft = '';
+      this.checkConnection();
       this.recordMessage = '';
       this.recordMessageIsError = false;
       this.$nextTick(this.scrollToBottom);
@@ -234,20 +274,22 @@ export default {
       return false;
     },
     async checkConnection() {
+      this.isChecking = true;
+      this.model = '';
+      this.models = [];
       try {
-        await sendLlmChat([
-          SYSTEM_MESSAGE,
-          { role: 'user', content: 'Reply with OK.' }
-        ]);
-        this.noConnection = false;
+        this.models = (await getModels()).filter(m => m.available);
+        const previous = this.visibleMessages.at(-1)?.selection;
+        const selected = this.models.find(m => m.id === previous);
+        // Never silently switch an existing local conversation to a cloud model.
+        const preferred = this.models.find(m => m.local) || (!this.lastRole && this.models[0]);
+        this.model = selected?.id || preferred?.id || '';
       } catch (error) {
-        if (this.clearHistoryIfAuthError(error)) {
-          this.noConnection = true;
-          return;
-        }
-        this.noConnection = true;
+        this.clearHistoryIfAuthError(error);
       } finally {
         this.isChecking = false;
+        this.noConnection = !this.models.length;
+        this.$nextTick(() => this.$refs.input?.focus());
       }
     },
     normalizeStoredMessage(message) {
@@ -259,6 +301,7 @@ export default {
       }
       return {
         role: message.role,
+        selection: message.selection,
         content: message.content,
         createdAt: this.isValidDateString(message.createdAt) ? message.createdAt : null,
         toolUsages: Array.isArray(message.toolUsages)
@@ -271,6 +314,7 @@ export default {
     createChatMessage(role, content, toolUsages = [], provider = null, model = null) {
       return {
         role,
+        selection: this.model,
         content,
         createdAt: new Date().toISOString(),
         toolUsages: Array.isArray(toolUsages) ? toolUsages : [],
@@ -296,45 +340,86 @@ export default {
         minute: '2-digit'
       });
     },
-    async sendMessage() {
-      if (!this.draft || this.isSending) return;
-      const userMessage = this.createChatMessage('user', this.draft);
-      this.messages.push(userMessage);
+    enter(event) {
+      if (event.isComposing || event.keyCode === 229) return;
+      event.preventDefault();
+      this.sendMessage();
+    },
+    sendMessage() {
+      if (!this.canSend || !this.draft.trim()) return;
+      this.messages.push(this.createChatMessage('user', this.draft.trim()));
       this.saveChatHistory();
       this.draft = '';
+      this.generate();
+    },
+    retry() {
+      if (this.canSend) this.generate(this.lastRole === 'assistant');
+    },
+    trackScroll() {
+      const el = this.$refs.conversation;
+      if (el) this.follow = el.scrollHeight - el.scrollTop - el.clientHeight < 48;
+    },
+    resetPreview() {
+      clearTimeout(this.previewTimer);
+      this.previewTimer = null;
+      this.partial = '';
+      this.pendingText = '';
+    },
+    receive(event) {
+      if (event.type === 'delta') {
+        // Batch tokens so long tables and code blocks are not reparsed for every token.
+        this.pendingText += event.text;
+        if (!this.previewTimer) {
+          this.previewTimer = setTimeout(() => {
+            this.partial = this.pendingText;
+            this.previewTimer = null;
+            this.$nextTick(() => { if (this.follow) this.scrollToBottom(); });
+          }, 80);
+        }
+        return;
+      }
+      if (event.type === 'buffered') this.activity = 'Waiting for local reply';
+      if (event.type === 'reset' || event.type === 'tool') {
+        this.resetPreview();
+        this.activity = event.type === 'reset' ? 'Thinking'
+          : event.name === 'search_records' ? 'Searching records' : 'Searching the web';
+      }
+      this.$nextTick(() => { if (this.follow) this.scrollToBottom(); });
+    },
+    async generate(regenerate = false) {
       this.isSending = true;
+      this.controller = new AbortController();
+      this.follow = true;
+      this.activity = 'Thinking';
+      this.recordMessage = '';
+      this.recordMessageIsError = false;
       this.$nextTick(this.scrollToBottom);
       try {
-        const response = await sendLlmChat(this.messages);
-        if (!response?.reply) {
-          throw new Error('No LLM reply');
-        }
+        const history = regenerate ? this.messages.slice(0, -1) : this.messages;
+        const response = await streamChat(history, this.model, this.controller.signal, this.receive);
+        if (regenerate) this.messages.pop();
         this.messages.push(this.createChatMessage(
-          'assistant',
-          response.reply,
-          response.toolUsages,
-          response.provider,
-          response.model
+          'assistant', response.reply, response.toolUsages, response.provider, response.model
         ));
-        this.noConnection = false;
-        this.recordMessage = '';
-        this.recordMessageIsError = false;
         this.saveChatHistory();
-        this.$nextTick(this.scrollToBottom);
       } catch (error) {
         if (this.clearHistoryIfAuthError(error)) {
+          this.models = [];
+          this.model = '';
           this.noConnection = true;
           return;
         }
-        this.saveChatHistory();
-        this.noConnection = true;
-        this.recordMessage = error?.code === 'ECONNABORTED'
-          ? 'LLM response timed out. Your message was kept; agent mode can take longer when it searches records.'
-          : 'LLM connection failed. Your message was kept.';
-        this.recordMessageIsError = true;
+        this.recordMessageIsError = !this.controller.signal.aborted;
+        this.recordMessage = this.recordMessageIsError
+          ? 'Reply failed. Retry or choose another model.' : 'Reply stopped.';
       } finally {
+        this.resetPreview();
+        this.controller = null;
         this.isSending = false;
-        this.$nextTick(this.scrollToBottom);
+        this.$nextTick(() => {
+          if (this.follow) this.scrollToBottom();
+          this.$refs.input?.focus();
+        });
       }
     },
     async saveChatRecord() {
@@ -370,13 +455,27 @@ export default {
 <style scoped>
 .llm-chat {
   max-width: 960px;
-  min-height: calc(100vh - 6rem);
-  max-height: calc(100vh - 3rem);
+  height: calc(100dvh - 7rem);
+  min-height: 28rem;
   display: flex;
   flex-direction: column;
   gap: 0.8rem;
 }
 
+select {
+  max-width: 100%;
+  min-width: 0;
+  border: 1px solid #bcccdc;
+  background: white;
+  color: #102a43;
+  padding: .45rem;
+  border-radius: 4px;
+}
+.chat-options { display: flex; align-items: center; justify-content: space-between; }
+.hint { color: #52667c; font-size: .8rem; }
+.inline-action { background: none; border: 0; padding: .2rem 0; color: #006a80; font-size: .78rem; cursor: pointer; }
+.inline-action:disabled { opacity: .5; }
+.page-header, .header-actions { flex-wrap: wrap; }
 .page-header h1 {
   margin: 0;
   color: #0f4c81;
@@ -515,7 +614,9 @@ export default {
 }
 
 .message {
-  max-width: min(44rem, 88%);
+  flex-shrink: 0;
+  min-width: 0;
+  max-width: min(48rem, 92%);
   padding: 0.5rem 0.6rem;
   border: 1px solid #d9e2ec;
   border-radius: 4px;
@@ -571,12 +672,6 @@ export default {
 .message-meta time {
   color: #7b8794;
   white-space: nowrap;
-}
-
-.content {
-  font-size: 0.84rem;
-  overflow: visible;
-  line-height: 1.38;
 }
 
 .tool-usage {
@@ -664,7 +759,7 @@ export default {
 textarea {
   width: 100%;
   resize: none;
-  height: 7rem;
+  height: 5rem;
   border: 1px solid #cfd7e2;
   border-radius: 4px;
   padding: 0.6rem;
@@ -680,17 +775,18 @@ textarea:focus {
 
 @media (max-width: 640px) {
   .llm-chat {
-    min-height: calc(100vh - 5rem);
-    max-height: none;
+    height: calc(100dvh - 7.5rem);
+    gap: .5rem;
     margin: 0.75rem;
   }
 
-  .composer {
-    grid-template-columns: 1fr;
-  }
+  .page-header { gap: .35rem; margin-bottom: 0; }
+  .header-actions { gap: .3rem; justify-content: center; }
+  .chat-options { gap: .5rem; }
+  .send-button { min-width: auto; }
 
   textarea {
-    height: 6rem;
+    height: 4rem;
   }
 }
 </style>

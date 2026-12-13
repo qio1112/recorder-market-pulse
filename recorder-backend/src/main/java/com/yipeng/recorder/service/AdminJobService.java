@@ -4,16 +4,19 @@ import com.yipeng.recorder.exception.ForbiddenException;
 import com.yipeng.recorder.exception.InvalidRequestException;
 import com.yipeng.recorder.job.BuiltInJobDefinitions;
 import com.yipeng.recorder.job.JobDispatcher;
+import com.yipeng.recorder.job.JobType;
 import com.yipeng.recorder.model.JobExecution;
 import com.yipeng.recorder.model.ScheduledJobConfig;
 import com.yipeng.recorder.model.User;
 import com.yipeng.recorder.repository.ScheduledJobConfigRepository;
 import com.yipeng.recorder.request.job.CreateScheduledJobConfigRequest;
+import com.yipeng.recorder.request.job.JobSymbolEdit;
 import com.yipeng.recorder.request.job.UpdateScheduledJobConfigRequest;
-import com.yipeng.recorder.utils.JobTriggerType;
-import com.yipeng.recorder.utils.JobScheduleType;
 import com.yipeng.recorder.response.job.JobExecutionResponse;
 import com.yipeng.recorder.response.job.ScheduledJobConfigResponse;
+import com.yipeng.recorder.utils.JobScheduleType;
+import com.yipeng.recorder.utils.JobStatus;
+import com.yipeng.recorder.utils.JobTriggerType;
 import org.apache.commons.lang3.StringUtils;
 import org.springframework.data.domain.Page;
 import org.springframework.data.domain.PageRequest;
@@ -35,12 +38,15 @@ public class AdminJobService {
     private final BuiltInJobSeeder builtInJobSeeder;
     private final JobSchedulerService jobSchedulerService;
     private final JobDispatcher jobDispatcher;
+    private final MarketPulseApiService marketPulse;
 
     public AdminJobService(ScheduledJobConfigRepository scheduledJobConfigRepository,
                            JobExecutionService jobExecutionService,
                            BuiltInJobSeeder builtInJobSeeder,
                            JobSchedulerService jobSchedulerService,
-                           JobDispatcher jobDispatcher) {
+                           JobDispatcher jobDispatcher,
+                           MarketPulseApiService marketPulse) {
+        this.marketPulse = marketPulse;
         this.scheduledJobConfigRepository = scheduledJobConfigRepository;
         this.jobExecutionService = jobExecutionService;
         this.builtInJobSeeder = builtInJobSeeder;
@@ -125,6 +131,38 @@ public class AdminJobService {
             throw new ForbiddenException("Built-in jobs cannot be deleted. Disable the job instead.");
         }
         scheduledJobConfigRepository.delete(config);
+    }
+
+    private ScheduledJobConfig symbolJob(Long id) {
+        ScheduledJobConfig config = getConfig(id);
+        if (!JobType.usesSymbolFiles(config.getJobType())) {
+            throw new InvalidRequestException("This job has no editable symbols.");
+        }
+        return config;
+    }
+
+    public Map<String, Object> getJobSymbols(Long id, User admin) {
+        String jobType = symbolJob(id).getJobType();
+        return Map.of("jobType", jobType, "files", marketPulse.getJobSymbols(jobType, admin));
+    }
+
+    @Transactional
+    public JobExecution saveAndRun(Long id, User admin, Map<String, JobSymbolEdit> edits) {
+        ScheduledJobConfig config = symbolJob(id);
+        Map<String, List<String>> selected = new LinkedHashMap<>();
+        edits.forEach((key, edit) -> {
+            if (edit == null || edit.selected() == null) {
+                throw new InvalidRequestException("Missing symbol selection.");
+            }
+            selected.put(key, edit.selected());
+        });
+        // Reserve the run first. A stale file or invalid selection rolls this transaction back.
+        JobExecution execution = jobExecutionService.queueSymbolRun(config, admin, selected);
+        if (execution.getStatus() == JobStatus.QUEUED) {
+            marketPulse.saveJobSymbols(config.getJobType(), edits, admin);
+            jobSchedulerService.runExecutionAfterCommit(execution.getId());
+        }
+        return execution;
     }
 
     @Transactional

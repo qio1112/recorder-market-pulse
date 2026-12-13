@@ -62,7 +62,7 @@ def test_decode_auth_token_rejects_expired_token(monkeypatch):
 
 
 def test_endpoint_scopes_are_not_interchangeable():
-    llm_auth = AuthContext(user_id="42", username="admin", scope="llm")
+    llm_auth = AuthContext(user_id="42", username="admin", scope="llm", is_admin=True)
     qdrant_auth = AuthContext(user_id="42", username="admin", scope="qdrant")
 
     assert require_llm_auth(llm_auth) == llm_auth

@@ -4,7 +4,7 @@
 
 - `recorder-frontend/`: Vue 3 SPA, routes, Vuex stores, API wrappers, reusable components, and views.
 - `recorder-backend/`: Java 17/Spring Boot API, Spring Security, JPA persistence, files, email, alerts, admin jobs, and internal-service gateways.
-- `market_pulse/`: Python/FastAPI APIs, market and option data sources, LangChain agents, Pydantic contracts, SearXNG MCP tools, and Qdrant embeddings.
+- `market_pulse/`: Python/FastAPI APIs, market and option data sources, a shared LLM runtime, Pydantic contracts, SearXNG MCP tools, and Qdrant embeddings.
 - `docs/`: implementation-oriented architecture and flow documentation.
 - `docker-compose.yml`: local/production container topology.
 - `build.sh`: selective frontend, backend, and Market Pulse build/deployment helper.
@@ -15,10 +15,10 @@
 | --- | --- | --- |
 | Vue frontend | Browser UI and local presentation state | Spring Boot `/api` |
 | Spring Boot backend | Browser auth, authorization, relational persistence, files, alerts, admin jobs, internal API gateway | MySQL, SMTP, filesystem, Market Pulse |
-| Market Pulse | Market data, option data, LangChain workflows, prompts, model selection, SearXNG search, Qdrant APIs | LLM providers, Qdrant, SearXNG MCP, resource files |
+| Market Pulse | Market data, option data, LLM services, prompts, model selection, SearXNG search, Qdrant APIs | LLM providers, Qdrant, SearXNG MCP, resource files |
 | Qdrant | Chunked vector index of Recorder records | Mounted persistent storage |
 | SearXNG | Search engine used by agents | Internet search providers |
-| SearXNG MCP | Authenticated HTTP MCP adapter exposing the SearXNG LangChain tool | SearXNG |
+| SearXNG MCP | Authenticated HTTP MCP adapter exposing `searxng_web_search` | SearXNG |
 
 The browser never calls Market Pulse, Qdrant, SearXNG, MCP, LM Studio, or OpenAI directly.
 
@@ -36,8 +36,8 @@ The browser never calls Market Pulse, Qdrant, SearXNG, MCP, LM Studio, or OpenAI
 
 ### Market Pulse owns
 
-- Every workflow/system prompt, model setting, output limit, agent, tool, structured output, and provider fallback decision.
-- LangChain agent creation through `create_agent` and asynchronous execution through `ainvoke`.
+- Workflow prompts, the model catalog, output limits, agents, tools, structured outputs, fallback execution and per-call usage metrics.
+- A typed service registry, validated structured generation and a bounded tool loop for chat.
 - Chat routing between public web search and private Recorder/Qdrant search.
 - Record-label generation and chat-to-record draft generation.
 - Per-symbol stock-news searching and summarization.
@@ -47,7 +47,7 @@ The browser never calls Market Pulse, Qdrant, SearXNG, MCP, LM Studio, or OpenAI
 ### Vue owns
 
 - Rendering, form state, local chat history, loading/error states, and client-side chart calculations.
-- It must not contain workflow prompts, provider selection, record-search routing, or direct internal-service URLs. A minimal UI system message may travel with chat history, but Market Pulse's system prompt is authoritative.
+- It must not contain workflow prompts, credentials, fallback execution, record-search routing, or direct internal-service URLs. A minimal UI system message may travel with chat history, but Market Pulse's system prompt is authoritative.
 
 ## Authentication Across Services
 
@@ -56,31 +56,29 @@ The backend validates the normal browser JWT first. For protected Market Pulse c
 - issuer `recorder-backend`;
 - audience `market-pulse`;
 - authenticated user identity and admin flag;
-- a narrow `llm` or `qdrant` scope;
+- a narrow `llm`, `qdrant` or `symbols` scope;
 - a short expiry, configured by `MARKET_PULSE_AUTH_TTL_SECONDS` and bounded to 30–300 seconds.
 
 Market Pulse derives Qdrant query identity from this token, not from a request-body user id. Qdrant payloads contain owner/public ACL data. A short synchronization delay after changing a record's visibility is accepted; the durable upsert job refreshes the payload.
 
 ## LLM Architecture
 
-Market Pulse uses one reusable provider runner and agent factory. Provider order is:
+Admins choose models from the Market Pulse catalog. Spring stores shared service preferences in MySQL. Daily market news, record labels and chat-to-record drafts initially use LM Studio, then GPT-6 Luna when configured, then the backup LM Studio. A saved preference can select GPT-6.2 Sol, specify a fallback or disable fallback. Health checks probe all configured models by default or one selected model.
 
-1. Primary LM Studio from the existing `LLM_*` configuration.
-2. OpenAI using `OPENAI_API_KEY` and `OPENAI_LLM_MODEL` (default `gpt-5.4-mini`).
-3. Existing fallback LM Studio from `LLM_FALLBACK_*`.
+Vue selects an available local model for new chats when possible. Each chat request stays on its selected model. Market Pulse streams LM Studio Chat Completions or OpenAI Responses through Spring. The authenticated usage report reads per-call metrics from the mounted Market Pulse resources directory. See [model settings and cost](scheduling-and-admin.md#llm-model-settings-and-cost).
 
-Failover is for provider unavailability such as connection failures, timeouts, rate limits, and server errors. Invalid requests and workflow errors are not silently rerun through another provider.
+On connection failures, timeouts, rate limits and server errors, the session can retry the current model turn on the next provider. Completed public searches remain in the conversation. Once private record results enter a session, provider failure stops that session. Invalid requests, tool errors and schema failures have separate handling.
 
 The LLM health endpoint tests providers independently and reports the first available provider/model. A healthy Market Pulse process and a healthy LLM are different checks: `/health` covers the FastAPI process, while `/llm/health` covers model providers.
 
 ## Search Architecture
 
-Two LangChain tool families are available to chat:
+Chat can use two request-scoped tools.
 
 - `search_records`: private semantic search over Qdrant. It is attached only for an admin request that explicitly asks for Recorder records or personal history such as notes, trades, portfolio activity, decisions, or preferences.
 - `searxng_web_search`: public/objective facts and current news.
 
-Market-news generation uses only SearXNG search results. The older yfinance news helper remains in `main/data_source/stock_news.py` for compatibility but is not part of the active news-summary agent.
+Market Pulse resolves a company or ETF exposure before issuing a news query. Search evidence comes from SearXNG MCP. The model returns a summary and article IDs, and Python reconstructs the sources from the retrieved results. See the [service guide](../market_pulse/README.md) for extension points and limits.
 
 ## Container Networking
 
@@ -96,7 +94,7 @@ The SearXNG configuration directory is bind-mounted from `${MARKET_PULSE_RESOURC
 
 ## Coding Rules
 
-- Put new LLM workflows, prompts, schemas, and tools under `market_pulse/main/llm`.
+- Put new LLM workflows, prompts, schemas, and tools under `market_pulse/main/llm`. Give each service a package in `services/` and register it in `registry.py`.
 - Put reusable external data acquisition under `market_pulse/main/data_source`.
 - Keep browser authentication and persistence coordination in Spring Boot.
 - Keep frontend API calls behind `recorder-frontend/src/api` and target only `/api`.

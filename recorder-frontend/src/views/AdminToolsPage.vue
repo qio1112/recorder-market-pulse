@@ -77,26 +77,28 @@
                     {{ displayStatus(group) || 'No runs' }}
                   </span>
                 </td>
-                <td class="row-actions">
-                  <button
-                    type="button"
-                    :class="{ spinning: isGroupTriggering(group) }"
-                    :disabled="isGroupTriggering(group)"
-                    @click="runGroup(group)"
-                  >
-                    {{ isGroupTriggering(group) ? 'Starting' : 'Run' }}
-                  </button>
-                  <button type="button" @click="toggleHistory(group.groupKey)">
-                    History
-                  </button>
-                  <button
-                    v-for="job in group.deletableJobs"
-                    :key="`delete-${job.id}`"
-                    type="button"
-                    @click="removeJob(job)"
-                  >
-                    Delete
-                  </button>
+                <td>
+                  <div class="row-actions">
+                    <button
+                      type="button"
+                      :class="{ spinning: isGroupTriggering(group) }"
+                      :disabled="isGroupTriggering(group)"
+                      @click="runGroup(group)"
+                    >
+                      {{ isGroupTriggering(group) ? 'Starting' : 'Run' }}
+                    </button>
+                    <button type="button" @click="toggleHistory(group.groupKey)">
+                      History
+                    </button>
+                    <button
+                      v-for="job in group.deletableJobs"
+                      :key="`delete-${job.id}`"
+                      type="button"
+                      @click="removeJob(job)"
+                    >
+                      Delete
+                    </button>
+                  </div>
                 </td>
               </tr>
               <tr v-if="expandedHistoryGroupKey === group.groupKey" class="history-row">
@@ -182,26 +184,28 @@
                     {{ displayStatus(group) || 'No runs' }}
                   </span>
                 </td>
-                <td class="row-actions">
-                  <button
-                    type="button"
-                    :class="{ spinning: isGroupTriggering(group) }"
-                    :disabled="isGroupTriggering(group)"
-                    @click="runGroup(group)"
-                  >
-                    {{ isGroupTriggering(group) ? 'Starting' : 'Run' }}
-                  </button>
-                  <button type="button" @click="toggleHistory(group.groupKey)">
-                    History
-                  </button>
-                  <button
-                    v-for="job in group.deletableJobs"
-                    :key="`delete-${job.id}`"
-                    type="button"
-                    @click="removeJob(job)"
-                  >
-                    Delete
-                  </button>
+                <td>
+                  <div class="row-actions">
+                    <button
+                      type="button"
+                      :class="{ spinning: isGroupTriggering(group) }"
+                      :disabled="isGroupTriggering(group)"
+                      @click="runGroup(group)"
+                    >
+                      {{ isGroupTriggering(group) ? 'Starting' : 'Run' }}
+                    </button>
+                    <button type="button" @click="toggleHistory(group.groupKey)">
+                      History
+                    </button>
+                    <button
+                      v-for="job in group.deletableJobs"
+                      :key="`delete-${job.id}`"
+                      type="button"
+                      @click="removeJob(job)"
+                    >
+                      Delete
+                    </button>
+                  </div>
                 </td>
               </tr>
               <tr v-if="expandedHistoryGroupKey === group.groupKey" class="history-row">
@@ -296,6 +300,8 @@
       </div>
     </section>
 
+    <llm-settings class="section-block" />
+
     <section v-if="otherJobGroups.length" class="section-block">
       <div class="section-header">
         <h2>Other Jobs</h2>
@@ -349,26 +355,28 @@
                     {{ displayStatus(group) || 'No runs' }}
                   </span>
                 </td>
-                <td class="row-actions">
-                  <button
-                    type="button"
-                    :class="{ spinning: isGroupTriggering(group) }"
-                    :disabled="isGroupTriggering(group)"
-                    @click="runGroup(group)"
-                  >
-                    {{ isGroupTriggering(group) ? 'Starting' : 'Run' }}
-                  </button>
-                  <button type="button" @click="toggleHistory(group.groupKey)">
-                    History
-                  </button>
-                  <button
-                    v-for="job in group.deletableJobs"
-                    :key="`delete-${job.id}`"
-                    type="button"
-                    @click="removeJob(job)"
-                  >
-                    Delete
-                  </button>
+                <td>
+                  <div class="row-actions">
+                    <button
+                      type="button"
+                      :class="{ spinning: isGroupTriggering(group) }"
+                      :disabled="isGroupTriggering(group)"
+                      @click="runGroup(group)"
+                    >
+                      {{ isGroupTriggering(group) ? 'Starting' : 'Run' }}
+                    </button>
+                    <button type="button" @click="toggleHistory(group.groupKey)">
+                      History
+                    </button>
+                    <button
+                      v-for="job in group.deletableJobs"
+                      :key="`delete-${job.id}`"
+                      type="button"
+                      @click="removeJob(job)"
+                    >
+                      Delete
+                    </button>
+                  </div>
                 </td>
               </tr>
               <tr v-if="expandedHistoryGroupKey === group.groupKey" class="history-row">
@@ -471,6 +479,8 @@
 </template>
 
 <script>
+import LlmSettings from '../components/LlmSettings.vue'
+import { DATA_UPDATE_JOB_TYPES, JOB_TYPE_LABELS } from '../utils/adminJobs.js'
 import {
   deleteJobConfig,
   getJobDashboard,
@@ -494,14 +504,6 @@ const STATUS_CHECK_JOB_TYPES = [
   'QDRANT_CONSISTENCY_CHECK'
 ]
 
-const DATA_UPDATE_JOB_TYPES = [
-  'STOCK_OPTION_DATA_UPDATE',
-  'STOCK_DAILY_HISTORY_UPDATE',
-  'STOCK_AFTER_CLOSE_REFRESH',
-  'MARKET_NEWS_SUMMARY_RECORD',
-  'COMBINE_EXPIRED_OPTION_PARQUET'
-]
-
 const HIDDEN_JOB_TYPES = [
   'QDRANT_RECORD_UPSERT',
   'QDRANT_RECORD_DELETE',
@@ -509,24 +511,9 @@ const HIDDEN_JOB_TYPES = [
   'FEAR_GREED_CLOSE_REFRESH'
 ]
 
-const JOB_TYPE_LABELS = {
-  MARKET_PULSE_HEALTH_CHECK: 'Market Pulse health check',
-  LLM_HEALTH_CHECK: 'LLM health check',
-  STOCK_DATA_FRESHNESS_CHECK: 'Stock data freshness check',
-  OPTION_DATA_FRESHNESS_CHECK: 'Option data freshness check',
-  QDRANT_CONSISTENCY_CHECK: 'Qdrant consistency check',
-  QDRANT_DATAFIX: 'Qdrant datafix',
-  STOCK_OPTION_DATA_UPDATE: 'Update day time option data',
-  STOCK_DAILY_HISTORY_UPDATE: 'Update stock daily history',
-  STOCK_AFTER_CLOSE_REFRESH: 'After-close stock data refresh',
-  MARKET_NEWS_SUMMARY_RECORD: 'Update market news summary',
-  COMBINE_EXPIRED_OPTION_PARQUET: 'Combine expired option parquet files',
-  SERVER_STATUS_EMAIL: 'Server status email',
-  JOB_EXECUTION_CLEANUP: 'Job execution cleanup'
-}
-
 export default {
   name: 'AdminToolsPage',
+  components: { LlmSettings },
   data() {
     return {
       isLoading: false,
@@ -603,8 +590,16 @@ export default {
       );
     }
   },
-  mounted() {
-    this.loadDashboard();
+  async mounted() {
+    await this.loadDashboard();
+    const { execution, jobType } = this.$route.query;
+    if (execution && DATA_UPDATE_JOB_TYPES.includes(jobType)) {
+      await this.$router.replace('/tools/admin');
+      this.expandedHistoryGroupKey = jobType;
+      this.expandedExecutionId = Number(execution);
+      this.showMessage('Job queued as execution #' + execution + '.', 'success');
+      await this.pollExecution(Number(execution), jobType);
+    }
   },
   methods: {
     async loadDashboard() {
@@ -654,6 +649,9 @@ export default {
       if (!group?.triggerJob) return;
       const jobType = group.jobType;
       const job = group.triggerJob;
+      if (DATA_UPDATE_JOB_TYPES.includes(jobType)) {
+        return this.$router.push('/tools/admin/jobs/' + job.id + '/symbols');
+      }
       const startedAt = Date.now();
       this.triggeringId = job.id;
       this.triggeringByJobType = { ...this.triggeringByJobType, [jobType]: true };
@@ -1049,6 +1047,7 @@ export default {
 
 .row-actions {
   display: flex;
+  align-items: center;
   flex-wrap: wrap;
   gap: 0.25rem;
 }

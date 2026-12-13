@@ -27,7 +27,7 @@ public class StockOptionDataUpdateJobHandler implements JobHandler {
     @Override
     public JobResult run(JobContext context) {
         String timeName = getStringParam(context, "timeName", "manual");
-        CronService.StockJobResult result = cronService.updateStockOptionDataJob(timeName);
+        CronService.StockJobResult result = cronService.updateStockOptionDataJob(timeName, context.symbols("option"));
         List<CronService.StockJobResult> emailResults = new ArrayList<>(List.of(result));
         Map<String, Object> details = new LinkedHashMap<>();
         details.put("timeName", timeName);

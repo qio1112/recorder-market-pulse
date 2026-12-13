@@ -358,6 +358,7 @@ def combine_expired_parquet_files_for_symbol(
 def combine_expired_parquet_files(
     parquet_root: Path | str = DEFAULT_TARGET_ROOT,
     today: date | str | None = None,
+    symbols: set[str] | None = None,
 ) -> int:
     _configure_logging()
     parquet_root = Path(parquet_root)
@@ -370,6 +371,8 @@ def combine_expired_parquet_files(
         if not symbol_path.name.startswith("symbol="):
             continue
         symbol = _strip_partition_prefix(symbol_path.name, "symbol=")
+        if symbols is not None and symbol not in symbols:
+            continue
         try:
             combined_count += combine_expired_parquet_files_for_symbol(symbol, parquet_root, today)
         except Exception as exc:

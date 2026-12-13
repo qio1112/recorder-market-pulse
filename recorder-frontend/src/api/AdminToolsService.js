@@ -34,3 +34,13 @@ export async function triggerJob(id) {
   const response = await http.post(`/admin-tools/jobs/configs/${id}/trigger`);
   return response.data;
 }
+
+export async function getJobSymbols(id) {
+  const response = await http.get('/admin-tools/jobs/configs/' + id + '/symbols');
+  return response.data;
+}
+
+export async function saveSymbolsAndRun(id, edits) {
+  const response = await http.post('/admin-tools/jobs/configs/' + id + '/symbols/run', edits);
+  return response.data;
+}

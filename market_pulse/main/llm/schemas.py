@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import date, datetime
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -17,14 +17,20 @@ class ChatMessage(ApiModel):
     content: str = Field(min_length=1)
 
 
+class ModelRoute(ApiModel):
+    primary: str = "local"
+    fallback: str = "auto"
+
+
+class RoutedRequest(ApiModel):
+    routing: ModelRoute | None = None
+
+
 class ChatRequest(ApiModel):
+    model: str | None = None
     messages: list[ChatMessage] = Field(min_length=1)
     chat_mode: str | None = Field(default=None, alias="chatMode")
     include_related_records: bool = Field(default=False, alias="includeRelatedRecords")
-
-
-class ChatAgentOutput(ApiModel):
-    reply: str = Field(min_length=1)
 
 
 class ChatResponse(ApiModel):
@@ -34,7 +40,7 @@ class ChatResponse(ApiModel):
     model: str | None = None
 
 
-class RecordLabelsRequest(ApiModel):
+class RecordLabelsRequest(RoutedRequest):
     title: str = ""
     content: str = ""
     max_labels: int = Field(default=8, ge=1, le=12, alias="maxLabels")
@@ -44,7 +50,7 @@ class RecordLabelsOutput(ApiModel):
     labels: list[str] = Field(default_factory=list, max_length=12)
 
 
-class ChatRecordRequest(ApiModel):
+class ChatRecordRequest(RoutedRequest):
     messages: list[ChatMessage] = Field(min_length=1)
 
 
@@ -78,20 +84,21 @@ class NewsArticle(ApiModel):
     summary: str = ""
 
 
+class SummarizedArticle(NewsArticle):
+    news_summary: str
+
+
 class StockNewsSummary(ApiModel):
     symbol: str
     summary: str
+    instrument_resolved: bool = True
     article_count: int = Field(ge=0)
-    articles: list[NewsArticle] = Field(default_factory=list)
+    articles: list[SummarizedArticle] = Field(default_factory=list)
 
 
-class StockNewsSymbolOutput(ApiModel):
-    summary: str = Field(min_length=1)
-    articles: list[NewsArticle] = Field(default_factory=list)
-
-
-class StockNewsRequest(ApiModel):
+class StockNewsRequest(RoutedRequest):
     symbols: list[str] | None = None
+    reporting_date: date | None = None
     max_news_per_symbol: int = Field(default=5, ge=1, le=20)
     max_workers: int = Field(default=4, ge=1, le=4)
 

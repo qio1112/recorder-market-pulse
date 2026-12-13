@@ -9,6 +9,8 @@ public class StockNewsSymbolSummaryResponse {
 
     private String symbol;
     private String summary;
+    @JsonProperty("instrument_resolved")
+    private boolean instrumentResolved = true;
     @JsonProperty("article_count")
     private Integer articleCount;
     private List<StockNewsArticleResponse> articles = new ArrayList<>();
@@ -27,6 +29,14 @@ public class StockNewsSymbolSummaryResponse {
 
     public void setSummary(String summary) {
         this.summary = summary;
+    }
+
+    public boolean isInstrumentResolved() {
+        return instrumentResolved;
+    }
+
+    public void setInstrumentResolved(boolean instrumentResolved) {
+        this.instrumentResolved = instrumentResolved;
     }
 
     public Integer getArticleCount() {

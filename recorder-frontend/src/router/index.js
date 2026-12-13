@@ -13,6 +13,7 @@ import OptionReturn from '../views/OptionReturn.vue'
 import OptionHistoryPage from '../views/OptionHistoryPage.vue'
 import ScheduledRecordsPage from '../views/ScheduledRecordsPage.vue'
 import AdminLlmChatPage from '../views/AdminLlmChatPage.vue'
+import AdminJobSymbolsPage from '../views/AdminJobSymbolsPage.vue'
 import AdminToolsPage from '../views/AdminToolsPage.vue'
 import PageNotFound from '../views/PageNotFound.vue'
 import CalendarPage from '../views/CalendarPage.vue'
@@ -41,6 +42,8 @@ const router = createRouter({
     { path: '/tools/option-return', component: OptionReturn, meta: { requiresAuth: true } },
     { path: '/tools/option-history', component: OptionHistoryPage, meta: { requiresAuth: true } },
     { path: '/tools/scheduled-records', component: ScheduledRecordsPage, meta: { requiresAuth: true } },
+    { path: '/tools/admin/jobs/:id(\\d+)/symbols', component: AdminJobSymbolsPage, props: true, meta: { requiresAuth: true, requiresAdmin: true } },
+    { path: '/tools/admin/llm-usage', component: () => import('../views/LlmUsagePage.vue'), meta: { requiresAuth: true, requiresAdmin: true } },
     { path: '/tools/admin', component: AdminToolsPage, meta: { requiresAuth: true, requiresAdmin: true } },
     { path: '/tools/llm-chat', component: AdminLlmChatPage, meta: { requiresAuth: true, requiresAdmin: true } },
     { path: '/account', component: UserAccountInfo, meta: { requiresAuth: true } },

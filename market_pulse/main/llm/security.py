@@ -11,7 +11,6 @@ import jwt
 from fastapi import Depends, Header, HTTPException
 from pydantic import BaseModel, Field
 
-
 TOKEN_AUDIENCE = "market-pulse"
 TOKEN_ISSUER = "recorder-backend"
 
@@ -46,7 +45,7 @@ def decode_auth_token(token: str) -> AuthContext:
         return AuthContext(
             user_id=str(claims["sub"]),
             username=str(claims.get("username") or claims["sub"]),
-            is_admin=bool(claims.get("admin", False)),
+            is_admin=claims.get("admin") is True,
             scope=str(claims["scope"]),
         )
     except (jwt.PyJWTError, KeyError, ValueError) as exc:
@@ -70,6 +69,8 @@ def _require_scope(auth: AuthContext, expected: str) -> AuthContext:
 
 
 def require_llm_auth(auth: AuthContext = Depends(require_auth_context)) -> AuthContext:
+    if not auth.is_admin:
+        raise HTTPException(status_code=403, detail="Admin LLM access required")
     return _require_scope(auth, "llm")
 
 
@@ -77,3 +78,9 @@ def require_qdrant_auth(
     auth: AuthContext = Depends(require_auth_context),
 ) -> AuthContext:
     return _require_scope(auth, "qdrant")
+
+
+def require_symbol_admin(auth: AuthContext = Depends(require_auth_context)) -> AuthContext:
+    if not auth.is_admin:
+        raise HTTPException(status_code=403, detail="Admin symbol access required")
+    return _require_scope(auth, "symbols")

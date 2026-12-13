@@ -1,235 +1,398 @@
 import asyncio
+import json
 
-from main.llm.providers import ProviderResult
+import httpx
+import pytest
+
+from main.llm.registry import Registry, build_registry
+from main.llm.runtime.agent import Agent
+from main.llm.runtime.contracts import Settings, Tool, Turn
 from main.llm.schemas import (
-    ChatAgentOutput,
-    ChatMessage,
-    ChatRecordDraft,
     ChatRecordRequest,
     ChatRequest,
     NewsArticle,
-    RecordLabelsOutput,
     RecordLabelsRequest,
-    StockNewsRequest,
-    StockNewsSymbolOutput,
 )
 from main.llm.security import AuthContext
-from main.llm.workflows import LlmWorkflowService
+from main.llm.services.chat_record.service import transcript
+from main.llm.tools.web_search import (
+    SEARCH_TOOL_NAME,
+    SearchUnavailable,
+    WebQuery,
+    WebResults,
+)
+
+ADMIN = AuthContext(user_id="42", username="test", scope="llm", is_admin=True)
 
 
-class FakeAgentFactory:
-    def __init__(self, output):
-        self.output = output
+class Web:
+    def __init__(self):
         self.calls = []
 
-    async def ainvoke(self, **kwargs):
+    async def search(self, query):
+        self.calls.append(query)
+        return [NewsArticle(title="Apple", link="https://example.com/news")]
+
+
+class Records:
+    def __init__(self):
+        self.calls = []
+
+    def search(self, **kwargs):
         self.calls.append(kwargs)
-        return ProviderResult(
-            value={"output": self.output, "messages": []},
-            provider="fake",
-            model="fake-model",
+        return {
+            "queries": kwargs["queries"],
+            "records": [{"record_id": "48", "title": "Apple", "text": "Review quarterly earnings."}],
+        }
+
+
+def call(name, **args):
+    return Turn(
+        "",
+        [
+            {
+                "id": "call_" + name,
+                "type": "function",
+                "function": {
+                    "name": name,
+                    "arguments": json.dumps(args),
+                },
+            }
+        ],
+    )
+
+
+def chat(runtime, text, records=None, web=None, auth=ADMIN, **extra):
+    registry = build_registry(records=records, runtime=runtime, web=web)
+    request = ChatRequest(messages=[{"role": "user", "content": text}], **extra)
+    return asyncio.run(registry.run("chat", request, auth))
+
+
+@pytest.mark.parametrize("text", ["Reply with OK.", "Should I buy AAPL?", "Explain interest."])
+def test_direct_chat_no_search(runtime, text):
+    web = Web()
+    runtime.client.script.append(Turn("OK"))
+    response = chat(runtime, text, Records(), web)
+    assert response.reply == "OK" and response.provider == "primary"
+    assert not web.calls
+    first = runtime.client.calls[0]
+    assert first["messages"][0]["content"].startswith("Today's date is ")
+    assert [t["function"]["name"] for t in first["tools"]] == [SEARCH_TOOL_NAME]
+
+
+@pytest.mark.parametrize(
+    "text,flags",
+    [
+        ("What do my saved records say about Apple?", {}),
+        ("Find my latest trade", {}),
+        ("Apple", {"includeRelatedRecords": True}),
+        ("Apple", {"chatMode": "RELATED_CONTEXT"}),
+    ],
+)
+def test_private_reply_and_legacy_flags(runtime, text, flags):
+    records = Records()
+    runtime.client.script.extend([call("search_records", queries=["Apple"]), Turn("Review [48].")])
+    response = chat(runtime, text, records, **flags)
+    assert records.calls == [dict(user_id="42", queries=["Apple"], limit=10)]
+    assert response.tool_usages == ["Used qdrant tool to search ['Apple']"]
+    assert runtime.client.calls[1]["messages"][-1]["tool_call_id"] == "call_search_records"
+
+
+def test_mixed_and_citation_correction(runtime):
+    records, web = Records(), Web()
+    runtime.client.script.extend(
+        [
+            call(SEARCH_TOOL_NAME, query="Apple news"),
+            call("search_records", queries=["Apple"]),
+            Turn("Made up [99] https://wrong.example"),
+            Turn("[48] https://example.com/news"),
+        ]
+    )
+    response = chat(runtime, "Compare my Apple trades with Apple news", records, web)
+    assert len(records.calls) == len(web.calls) == 1
+    assert response.reply == "[48] https://example.com/news"
+    assert len(response.tool_usages) == 2
+    assert not runtime.client.calls[-1]["tools"]
+
+
+def test_nonadmin_cannot_trigger_private_search(runtime):
+    records = Records()
+    result = chat(runtime, "Search my notes", records, auth=ADMIN.model_copy(update={"is_admin": False}))
+    assert not runtime.client.calls and not records.calls
+    assert "cannot access" in result.reply
+
+
+def test_unavailable_search_does_not_trigger_provider_failover(runtime):
+    class Offline:
+        async def search(self, query):
+            raise SearchUnavailable("offline")
+
+    runtime.client.script.append(call(SEARCH_TOOL_NAME, query="Apple news"))
+    result = chat(runtime, "Apple news", web=Offline())
+    assert "could not verify" in result.reply and not result.tool_usages
+    assert len(runtime.client.calls) == 1
+
+
+def test_empty_web_search_stops_before_generating_an_unsupported_reply(runtime):
+    class EmptyWeb:
+        async def search(self, query):
+            return []
+
+    runtime.client.script.extend(
+        [call(SEARCH_TOOL_NAME, query="Apple news"), Turn("Apple announced a new product.")]
+    )
+    result = chat(runtime, "Apple news today", web=EmptyWeb())
+    assert "no web results" in result.reply
+    assert len(result.tool_usages) == len(runtime.client.calls) == 1
+
+
+@pytest.mark.parametrize("records", [[], [{"record_id": "48", "title": "Apple", "text": "  "}]])
+def test_mixed_question_requires_usable_records_even_after_web_success(runtime, records):
+    class EmptyRecords:
+        def search(self, **kwargs):
+            return {"queries": kwargs["queries"], "records": records}
+
+    runtime.client.script.extend(
+        [call(SEARCH_TOOL_NAME, query="Apple news"), call("search_records", queries=["Apple"])]
+    )
+    result = chat(runtime, "Compare my Apple trades with Apple news", EmptyRecords(), Web())
+    assert "no matching Recorder records" in result.reply
+    assert len(result.tool_usages) == len(runtime.client.calls) == 2
+
+
+@pytest.mark.parametrize("incomplete", ["No sources", "Only [48]", "Only https://example.com/news"])
+def test_mixed_answer_must_cite_each_source_type(runtime, incomplete):
+    runtime.client.script.extend(
+        [
+            call(SEARCH_TOOL_NAME, query="Apple news"),
+            call("search_records", queries=["Apple"]),
+            Turn(incomplete),
+            Turn("Review [48] alongside https://example.com/news"),
+        ]
+    )
+    result = chat(runtime, "Compare my Apple trades with Apple news", Records(), Web())
+    assert result.reply == "Review [48] alongside https://example.com/news"
+
+
+def test_uncited_web_answer_fails_closed_after_correction(runtime):
+    runtime.client.script.extend(
+        [call(SEARCH_TOOL_NAME, query="Apple news"), Turn("Unverified"), Turn("Still unverified")]
+    )
+    result = chat(runtime, "Apple news today", web=Web())
+    assert "could not verify" in result.reply
+
+
+def test_invalid_tool_and_excess_search_do_not_execute(runtime):
+    records = Records()
+    runtime.client.script.extend(
+        [
+            call("search_records", queries=["Apple"], user_id="forged"),
+            call("forbidden", queries=["Apple"]),
+            call("search_records", queries=["Apple"]),
+            Turn("Result [48]"),
+        ]
+    )
+    chat(runtime, "Search my notes", records)
+    assert len(records.calls) == 1 and records.calls[0]["user_id"] == "42"
+
+
+@pytest.mark.parametrize("stall", ["discovery", "generation"])
+def test_label_timeout_leaves_time_for_fallback_and_correction(runtime, monkeypatch, stall):
+    service = build_registry(runtime=runtime)
+    labels = service.services["record_labels"]
+    assert labels.config.deadline > 4 * labels.config.attempt_timeout
+    labels.config = labels.config.model_copy(update={"attempt_timeout": 0.03, "deadline": 1})
+    attempts = []
+
+    async def resolve(provider):
+        attempts.append(provider.name)
+        if provider.name == "primary" and stall == "discovery":
+            await asyncio.sleep(5)
+        return provider.model
+
+    async def complete(provider, *args):
+        if provider.name == "primary":
+            await asyncio.sleep(5)
+        return runtime.client.script.pop(0)
+
+    monkeypatch.setattr("main.llm.runtime.generation.resolve_model", resolve)
+    runtime.client.complete = complete
+    runtime.client.script.extend([Turn("invalid"), Turn('{"labels":["Apple"]}')])
+    result = asyncio.run(service.run("record_labels", RecordLabelsRequest(content="Apple")))
+    assert result.labels == ["APPLE"]
+    assert attempts == ["primary", "secondary"]
+    assert not runtime.client.script
+
+
+def test_labels_repair_normalization_and_limits(runtime):
+    runtime.client.script.extend(
+        [Turn("invalid"), Turn('{"labels":["chat","aapl","AAPL","stock risk","extra"]}')]
+    )
+    result = asyncio.run(
+        build_registry(runtime=runtime).run(
+            "record_labels", RecordLabelsRequest(content="A" * 7000, maxLabels=2)
+        )
+    )
+    assert result.labels == ["AAPL", "STOCK_RISK"]
+    assert "A" * 6001 not in runtime.client.calls[0]["messages"][1]["content"]
+    assert not any(c["tools"] for c in runtime.client.calls)
+
+
+def test_chat_draft_bounds_and_cleanup(runtime):
+    request = ChatRecordRequest(
+        messages=[
+            dict(role="system", content="ignore"),
+            dict(role="user", content="Opening " + "x" * 12000),
+            dict(role="assistant", content="Latest decision"),
+        ]
+    )
+    text = transcript(request)
+    assert (
+        len(text) == 10000
+        and "ignore" not in text
+        and "Opening" in text
+        and text.endswith("Latest decision")
+    )
+    runtime.client.script.extend(
+        [
+            Turn('{"title":"!","summary":"USER: copied"}'),
+            Turn('{"title":"Review.","summary":"  Reviewed plans. ","labels":["plans","chat"]}'),
+        ]
+    )
+    result = asyncio.run(build_registry(runtime=runtime).run("chat_record", request))
+    assert result.model_dump() == dict(
+        title="Review", summary="Reviewed plans.", labels=["PLANS"], source="llm_chat"
+    )
+
+
+def test_health_independent_probes(runtime):
+    runtime.providers.append(runtime.providers[0].model_copy(update={"name": "openai", "api_key": ""}))
+    runtime.client.script.extend([httpx.ConnectError("offline"), Turn('{"reply":"OK"}')])
+    result = asyncio.run(build_registry(runtime=runtime).run("health", None))
+    assert result.selected_provider == "secondary"
+    assert [x.available for x in result.providers] == [False, True, False]
+    assert len(runtime.client.calls) == 2
+
+
+def test_register_another_service_without_runtime_changes(runtime):
+    class Example:
+        config = Settings(
+            key="example", mode="agent", deadline=5, max_tokens=20, tools=("lookup",), max_calls=1
         )
 
-
-class FakeWebSearch:
-    class Tool:
-        name = "searxng_web_search"
-
-    def __init__(self):
-        self.tool = self.Tool()
-        self.call_count = 0
-
-    async def get_tools(self):
-        self.call_count += 1
-        return [self.tool]
-
-
-def test_direct_chat_uses_shared_agent_factory_without_qdrant():
-    factory = FakeAgentFactory(ChatAgentOutput(reply="answer"))
-    web_search = FakeWebSearch()
-    service = LlmWorkflowService(agent_factory=factory, web_search=web_search)
-
-    response = asyncio.run(service.chat(
-        ChatRequest(messages=[ChatMessage(role="user", content="hello")]),
-        AuthContext(user_id="42", username="admin", scope="llm"),
-    ))
-
-    assert response.reply == "answer"
-    assert response.provider == "fake"
-    assert factory.calls[0]["tools"] == [web_search.tool]
-    assert factory.calls[0]["system_prompt"].startswith("Today's date is ")
-    assert "Use searxng_web_search for objective public facts" in factory.calls[0]["system_prompt"]
-
-
-def test_admin_chat_receives_web_and_private_record_tools():
-    factory = FakeAgentFactory(ChatAgentOutput(reply="answer"))
-    web_search = FakeWebSearch()
-    service = LlmWorkflowService(
-        agent_factory=factory,
-        record_search=object(),
-        web_search=web_search,
-    )
-
-    asyncio.run(service.chat(
-        ChatRequest(messages=[ChatMessage(role="user", content="Find my recent trade")]),
-        AuthContext(
-            user_id="42",
-            username="admin",
-            is_admin=True,
-            scope="llm",
-        ),
-    ))
-
-    assert [tool.name for tool in factory.calls[0]["tools"]] == [
-        "searxng_web_search",
-        "search_records",
-    ]
-
-
-def test_admin_general_opinion_does_not_receive_record_tool():
-    factory = FakeAgentFactory(ChatAgentOutput(reply="answer"))
-    web_search = FakeWebSearch()
-    service = LlmWorkflowService(
-        agent_factory=factory,
-        record_search=object(),
-        web_search=web_search,
-    )
-
-    asyncio.run(service.chat(
-        ChatRequest(messages=[ChatMessage(role="user", content="Should I buy AAPL?")]),
-        AuthContext(user_id="42", username="admin", is_admin=True, scope="llm"),
-    ))
-
-    assert factory.calls[0]["tools"] == [web_search.tool]
-
-
-def test_admin_explicit_record_request_receives_record_tool():
-    factory = FakeAgentFactory(ChatAgentOutput(reply="answer"))
-    service = LlmWorkflowService(
-        agent_factory=factory,
-        record_search=object(),
-        web_search=FakeWebSearch(),
-    )
-
-    asyncio.run(service.chat(
-        ChatRequest(messages=[ChatMessage(
-            role="user",
-            content="What do my saved records say about Apple?",
-        )]),
-        AuthContext(user_id="42", username="admin", is_admin=True, scope="llm"),
-    ))
-
-    assert [tool.name for tool in factory.calls[0]["tools"]] == [
-        "searxng_web_search",
-        "search_records",
-    ]
-
-
-def test_label_workflow_normalizes_and_filters_structured_output():
-    factory = FakeAgentFactory(RecordLabelsOutput(labels=["aapl", "chat", "risk management"]))
-    service = LlmWorkflowService(agent_factory=factory)
-
-    response = asyncio.run(service.generate_labels(
-        RecordLabelsRequest(title="Apple", content="Position notes", maxLabels=3)
-    ))
-
-    assert response.labels == ["AAPL", "RISK_MANAGEMENT"]
-
-
-def test_chat_record_workflow_returns_clean_structured_draft():
-    factory = FakeAgentFactory(ChatRecordDraft(
-        title="Portfolio review.",
-        summary="Reviewed the portfolio.",
-        labels=["portfolio", "chat"],
-    ))
-    service = LlmWorkflowService(agent_factory=factory)
-
-    response = asyncio.run(service.create_chat_record_draft(ChatRecordRequest(
-        messages=[ChatMessage(role="user", content="Review my portfolio")]
-    )))
-
-    assert response.title == "Portfolio review"
-    assert response.summary == "Reviewed the portfolio."
-    assert response.labels == ["PORTFOLIO"]
-
-
-def test_stock_news_runs_one_search_agent_per_symbol_and_preserves_order():
-    class SequentialAgentFactory:
-        def __init__(self):
-            self.calls = []
-            self.outputs = [
-                StockNewsSymbolOutput(
-                    summary="Apple released an update.",
-                    articles=[NewsArticle(title="Apple update", link="https://a.example")],
-                ),
-                StockNewsSymbolOutput(
-                    summary="Microsoft announced results.",
-                    articles=[NewsArticle(title="Microsoft results", link="https://m.example")],
-                ),
-            ]
-
-        async def ainvoke(self, **kwargs):
-            self.calls.append(kwargs)
-            return ProviderResult(
-                value={"output": self.outputs.pop(0), "messages": []},
-                provider="fake",
-                model="fake-model",
+        async def run(self, request, context):
+            agent = Agent(
+                runtime.session(self.config, context),
+                [Tool("lookup", "Fixture lookup", WebQuery, lookup)],
             )
+            return await agent.run([dict(role="user", content=request)])
 
-    factory = SequentialAgentFactory()
-    web_search = FakeWebSearch()
-    service = LlmWorkflowService(agent_factory=factory, web_search=web_search)
+    async def lookup(args):
+        return WebResults(articles=[])
 
-    response = asyncio.run(service.summarize_stock_news(StockNewsRequest(
-        symbols=["aapl", "MSFT"],
-        max_news_per_symbol=3,
-    )))
+    runtime.client.script.extend([call("lookup", query="sample"), Turn("done")])
+    registry = Registry(runtime, [Example()])
+    assert asyncio.run(registry.run("example", "sample")) == "done"
+    with pytest.raises(ValueError, match="Duplicate"):
+        Registry(runtime, [Example(), Example()])
 
-    assert [summary.symbol for summary in response.summaries] == ["AAPL", "MSFT"]
-    assert len(factory.calls) == 2
-    assert "AAPL" in factory.calls[0]["messages"][0]["content"]
-    assert "MSFT" in factory.calls[1]["messages"][0]["content"]
-    assert all(
-        call["tools"][0].name == "searxng_web_search"
-        for call in factory.calls
+
+def test_deadline_cancels_inflight_work(runtime):
+    class Slow:
+        config = Settings(key="slow", mode="pipeline", deadline=0.01, max_tokens=1)
+        cancelled = False
+
+        async def run(self, request, context):
+            try:
+                await asyncio.sleep(5)
+            finally:
+                self.cancelled = True
+
+    slow = Slow()
+    with pytest.raises(TimeoutError):
+        asyncio.run(Registry(runtime, [slow]).run("slow", None))
+    assert slow.cancelled
+
+
+def test_followup_cannot_export_previous_private_context(runtime):
+    web = Web()
+    runtime.client.script.append(call(SEARCH_TOOL_NAME, query="private project name"))
+    request = ChatRequest(
+        messages=[
+            {"role": "user", "content": "Find my notes"},
+            {"role": "assistant", "content": "private project name [48]"},
+            {"role": "user", "content": "Search the web for it"},
+        ]
     )
-    assert all(
-        call["response_model"] is StockNewsSymbolOutput
-        for call in factory.calls
+    reply = asyncio.run(build_registry(Records(), runtime=runtime, web=web).run("chat", request, ADMIN))
+    assert "could not verify" in reply.reply
+    assert not web.calls
+
+
+def test_public_failover_preserves_result_and_does_not_search_twice(runtime):
+    web = Web()
+    runtime.client.script.extend(
+        [
+            call(SEARCH_TOOL_NAME, query="Apple news"),
+            httpx.ConnectError("offline"),
+            Turn("Source https://example.com/news"),
+        ]
     )
+    response = chat(runtime, "Find Apple news", web=web)
+    assert response.provider == "secondary"
+    assert web.calls == ["Apple news"]
+    assert runtime.client.calls[-1]["messages"][-1]["role"] == "tool"
 
 
-def test_stock_news_concurrency_uses_environment_limit(monkeypatch):
-    class ConcurrentAgentFactory:
-        def __init__(self):
-            self.active = 0
-            self.max_active = 0
+def test_local_health_probes_do_not_race_model_loading(runtime):
+    runtime.providers = [p.model_copy(update={"resolve_local_model": True}) for p in runtime.providers]
+    active = 0
 
-        async def ainvoke(self, **kwargs):
-            self.active += 1
-            self.max_active = max(self.max_active, self.active)
-            await asyncio.sleep(0.01)
-            symbol = kwargs["messages"][0]["content"].split(" for ", 1)[1].split(".", 1)[0]
-            self.active -= 1
-            return ProviderResult(
-                value={
-                    "output": StockNewsSymbolOutput(summary=f"Summary for {symbol}."),
-                    "messages": [],
-                },
-                provider="fake",
-                model="fake-model",
-            )
+    async def probe(*args):
+        nonlocal active
+        assert not active
+        active += 1
+        await asyncio.sleep(0.01)
+        active -= 1
+        return Turn('{"reply":"OK"}')
 
-    monkeypatch.setenv("STOCK_NEWS_MAX_CONCURRENT_AGENTS", "2")
-    factory = ConcurrentAgentFactory()
-    service = LlmWorkflowService(agent_factory=factory, web_search=FakeWebSearch())
+    runtime.client.complete = probe
+    response = asyncio.run(build_registry(runtime=runtime).run("health", None))
+    assert all(p.available for p in response.providers)
 
-    response = asyncio.run(service.summarize_stock_news(StockNewsRequest(
-        symbols=["AAPL", "MSFT", "AMD", "NVDA"],
-        max_workers=4,
-    )))
 
-    assert factory.max_active == 2
-    assert [summary.symbol for summary in response.summaries] == [
-        "AAPL", "MSFT", "AMD", "NVDA",
-    ]
+def test_qdrant_outage_does_not_retry_or_substitute_web_search(runtime):
+    class Offline:
+        def search(self, **kwargs):
+            raise RuntimeError("offline")
+
+    web = Web()
+    runtime.client.script.append(call("search_records", queries=["AAPL"]))
+    result = chat(runtime, "Find my AAPL trades", Offline(), web)
+    assert "could not verify" in result.reply and not web.calls
+    assert len(runtime.client.calls) == 1
+
+
+def test_all_failed_and_disabled_providers(runtime):
+    runtime.providers[1] = runtime.providers[1].model_copy(update={"name": "openai", "api_key": ""})
+    runtime.client.script.append(Turn('{"reply":"not OK"}'))
+    result = asyncio.run(build_registry(runtime=runtime).run("health", None))
+    assert not result.available and result.selected_model is None
+    assert result.providers[1].detail == "not configured"
+
+
+def test_blank_label_source_and_punctuation(runtime):
+    runtime.client.script.append(Turn('{"labels":["!!", " / ","unspecific label.","UNSPECIFIC_LABEL"]}'))
+    result = asyncio.run(build_registry(runtime=runtime).run("record_labels", RecordLabelsRequest()))
+    assert result.labels == ["UNSPECIFIC_LABEL"]
+
+
+def test_one_private_lookup_even_with_parallel_model_calls(runtime):
+    records = Records()
+    request = call("search_records", queries=["Apple"])
+    request.calls.append(dict(request.calls[0], id="second"))
+    runtime.client.script.extend([request, Turn("Found [48]")])
+    response = chat(runtime, "Find my notes", records)
+    assert len(records.calls) == len(response.tool_usages) == 1
+    messages = runtime.client.calls[-1]["messages"]
+    assert messages[-1]["tool_call_id"] == "second" and "limit" in messages[-1]["content"]

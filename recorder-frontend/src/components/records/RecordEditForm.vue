@@ -184,12 +184,7 @@
 
 <script>
 import { getRecFile } from '../../api/RecordService.js'
-import { generateRecordLabels, sendLlmChat } from '../../api/LlmService.js'
-
-const SYSTEM_MESSAGE = {
-  role: 'system',
-  content: 'You are a concise assistant for the Recorder admin user.'
-}
+import { generateRecordLabels } from '../../api/LlmService.js'
 
 const WEEKDAY_OPTIONS = [
   { value: 'MONDAY', label: 'Mon' },
@@ -244,8 +239,6 @@ export default {
         : false,
       imagePreviews: [],
       existingImageFiles: [],
-      isCheckingLlm: true,
-      noLlmConnection: true,
       isGeneratingLabels: false,
       labelMessage: '',
       labelMessageIsError: false,
@@ -258,7 +251,6 @@ export default {
   },
   mounted() {
     this.loadExistingImageFiles();
-    this.checkLlmConnection();
   },
   beforeUnmount() {
     this.cleanupImagePreviews();
@@ -272,7 +264,7 @@ export default {
       return this.existingFiles.filter((file) => file.fileType !== 'IMAGE');
     },
     showGenerateLabelsButton() {
-      return !this.isCheckingLlm && !this.noLlmConnection;
+      return this.$store.getters['user/isAdmin'];
     },
     labelSourceText() {
       return `${this.form.title || ''}\n${this.form.content || ''}`.trim();
@@ -408,20 +400,6 @@ export default {
         return false;
       }
       return true;
-    },
-    async checkLlmConnection() {
-      this.isCheckingLlm = true;
-      try {
-        await sendLlmChat([
-          SYSTEM_MESSAGE,
-          { role: 'user', content: 'Reply with OK.' }
-        ]);
-        this.noLlmConnection = false;
-      } catch (error) {
-        this.noLlmConnection = true;
-      } finally {
-        this.isCheckingLlm = false;
-      }
     },
     async generateLabels() {
       if (this.isGeneratingLabels || !this.labelSourceText) return;

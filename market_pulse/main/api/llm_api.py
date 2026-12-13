@@ -1,10 +1,15 @@
-"""LangChain agent API routes."""
+"""Recorder LLM service routes."""
 
-from functools import lru_cache
+import asyncio
+import json
+from typing import Literal
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi.responses import StreamingResponse
 
 from main.llm.providers import NoLlmProviderAvailable
+from main.llm.registry import Registry
+from main.llm.runtime.routing import UnknownModel, models
 from main.llm.schemas import (
     ChatRecordDraft,
     ChatRecordRequest,
@@ -15,30 +20,27 @@ from main.llm.schemas import (
     RecordLabelsRequest,
 )
 from main.llm.security import AuthContext, require_llm_auth
-from main.llm.tools import QdrantRecordSearch
-from main.llm.workflows import LlmWorkflowService, check_provider_health
+from main.llm.services.health.schemas import Request as ProbeRequest
 from main.utils.logger_utils import setup_logging
 
 router = APIRouter(prefix="/llm", tags=["llm"])
 logger = setup_logging("llm_api")
 
 
-@lru_cache(maxsize=1)
-def get_workflow_service() -> LlmWorkflowService:
-    from main.api.qdrant_api import _get_clients
-
-    qdrant, embed_model = _get_clients()
-    return LlmWorkflowService(record_search=QdrantRecordSearch(qdrant, embed_model))
+def get_workflow_service(request: Request) -> Registry:
+    return request.app.state.llm
 
 
 @router.post("/chat", response_model=ChatResponse, response_model_by_alias=True)
 async def chat(
     payload: ChatRequest,
     auth: AuthContext = Depends(require_llm_auth),
-    service: LlmWorkflowService = Depends(get_workflow_service),
+    service: Registry = Depends(get_workflow_service),
 ):
     try:
-        return await service.chat(payload, auth)
+        return await service.run("chat", payload, auth)
+    except UnknownModel as exc:
+        raise HTTPException(400, "Unknown model") from exc
     except NoLlmProviderAvailable as exc:
         logger.warning("LLM chat request failed: %s", exc)
         raise HTTPException(status_code=503, detail="No LLM connection") from exc
@@ -51,10 +53,10 @@ async def chat(
 async def record_labels(
     payload: RecordLabelsRequest,
     _auth: AuthContext = Depends(require_llm_auth),
-    service: LlmWorkflowService = Depends(get_workflow_service),
+    service: Registry = Depends(get_workflow_service),
 ):
     try:
-        return await service.generate_labels(payload)
+        return await service.run("record_labels", payload, _auth)
     except NoLlmProviderAvailable as exc:
         raise HTTPException(status_code=503, detail="No LLM connection") from exc
     except Exception as exc:
@@ -66,10 +68,10 @@ async def record_labels(
 async def chat_record(
     payload: ChatRecordRequest,
     _auth: AuthContext = Depends(require_llm_auth),
-    service: LlmWorkflowService = Depends(get_workflow_service),
+    service: Registry = Depends(get_workflow_service),
 ):
     try:
-        return await service.create_chat_record_draft(payload)
+        return await service.run("chat_record", payload, _auth)
     except NoLlmProviderAvailable as exc:
         raise HTTPException(status_code=503, detail="No LLM connection") from exc
     except Exception as exc:
@@ -78,5 +80,77 @@ async def chat_record(
 
 
 @router.get("/health", response_model=LlmHealthResponse)
-async def llm_health():
-    return await check_provider_health()
+async def llm_health(
+    model: str = "all",
+    service: Registry = Depends(get_workflow_service),
+    auth: AuthContext = Depends(require_llm_auth),
+):
+    try:
+        return await service.run("health", ProbeRequest(model=None if model == "all" else model), auth)
+    except UnknownModel as exc:
+        raise HTTPException(400, "Unknown model") from exc
+
+
+@router.get("/models")
+async def llm_models(
+    service: Registry = Depends(get_workflow_service), auth: AuthContext = Depends(require_llm_auth)
+):
+    return await models(service.runtime.providers)
+
+
+@router.get("/usage")
+def usage(
+    period: Literal["1", "7", "30", "month"] = "month",
+    service: Registry = Depends(get_workflow_service),
+    auth: AuthContext = Depends(require_llm_auth),
+):
+    return service.runtime.usage.report(period)
+
+
+@router.post("/chat/stream")
+async def stream_chat(
+    payload: ChatRequest,
+    auth: AuthContext = Depends(require_llm_auth),
+    service: Registry = Depends(get_workflow_service),
+):
+    try:
+        service.selection(payload)
+    except UnknownModel as exc:
+        raise HTTPException(400, "Unknown model") from exc
+
+    async def events():
+        queue = asyncio.Queue(maxsize=64)
+
+        async def produce():
+            try:
+                response = await service.run("chat", payload, auth, emit=queue.put)
+                await queue.put({"type": "done", **response.model_dump(by_alias=True)})
+            except Exception as exc:
+                logger.warning("Chat stream failed: %s", type(exc).__name__)
+                await queue.put(
+                    {
+                        "type": "error",
+                        "message": "Could not finish this reply. Retry or choose another model.",
+                    }
+                )
+
+        task = asyncio.create_task(produce())
+        try:
+            while True:
+                try:
+                    event = await asyncio.wait_for(queue.get(), 3)
+                except asyncio.TimeoutError:
+                    yield b"\n"
+                    continue
+                yield (json.dumps(event, ensure_ascii=False) + "\n").encode()
+                if event["type"] in {"done", "error"}:
+                    break
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+    return StreamingResponse(
+        events(),
+        media_type="application/x-ndjson",
+        headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"},
+    )
