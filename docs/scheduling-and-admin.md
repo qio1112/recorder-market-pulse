@@ -111,7 +111,7 @@ Spring saves each completed group independently. In the admin page's raw executi
 - `noNewsSymbols` lists verified instruments with zero daily stories. A saved record can contain a no-news notice.
 - `failedSymbols` lists all symbols in groups with no saved record, including unfinished groups. A symbol can appear in both lists if the search found no news and the record save failed.
 
-Failed attempts also include `failedGroups`, `unfinishedGroups` and the original `newsPlan`. A retry retains no-news results from saved groups and refreshes the lists for groups it processes again. Automatic retries reuse the reporting date and skip completed groups. A separate manual run creates a fresh plan. The coordinator stops accepting results at its deadline, so late HTTP responses cannot create additional records.
+For HTTP failures, `failureReasons` identifies blocked groups and distinguishes insufficient budget from unavailable search or generation. Failed attempts also include `failedGroups`, `unfinishedGroups` and the original `newsPlan`. A retry retains no-news results from saved groups and refreshes the lists for groups it processes again. Automatic retries reuse the reporting date and skip completed groups. A separate manual run creates a fresh plan. The coordinator stops accepting results at its deadline, so late HTTP responses cannot create additional records.
 
 ## LLM model settings and cost
 
@@ -119,15 +119,24 @@ Open **Admin Tools → LLM model settings** above Other Jobs. Save settings appl
 
 | Service | Initial model | Initial fallback |
 | --- | --- | --- |
-| Daily market news, Record labels, Chat to record | Primary LM Studio | GPT-6 Luna if configured, then backup LM Studio |
+| Daily market news | SearXNG only with primary LM Studio summaries | Off |
+| Record labels, Chat to record | Primary LM Studio | GPT-6 Luna if configured, then backup LM Studio |
 | Health check | All configured models | Each is tested independently |
 | Interactive chat | Available local model when possible | Same-model buffered reply if LM Studio rejects streaming |
 
-For generation jobs, **Auto** uses the initial fallback order for primary LM Studio. With an OpenAI primary it tries primary and backup LM Studio. With backup LM Studio it tries primary LM Studio. Select a specific fallback for a single alternative or **Off** to keep inference on one model. Cloud options are GPT-6 Luna for economy and GPT-6.2 Sol for performance. Selecting a cloud model or allowing cloud fallback can send the job input to OpenAI. Chat to record uses its own preferences even when the conversation used a local model.
+For **Daily market news**, select **SearXNG only** or **SearXNG + OpenAI Web Search**. Both use the selected SearXNG summary model and fallback. To keep news free of OpenAI charges, use SearXNG only with a local model and **Off** or **Auto**. Auto uses only local models for news. An explicit OpenAI summary model or fallback can incur token charges.
+
+Combined mode adds a search with GPT-6 Luna or GPT-6.2 Sol for every verified symbol within budget. It requires `OPENAI_API_KEY` in Market Pulse and sends the public instrument details, date and previously selected headlines. Up to two hosted searches per symbol per attempt can incur charges. Retrying an unsaved group can incur additional charges. The service merges distinct stories within the same article limit. Each story lists its search sources below the article link. Provider availability remains in the Market Pulse response. If one provider fails or the supplemental budget runs out, a successful result from the other provider can still be saved.
+
+Existing SearXNG settings keep their summary choices. Spring interprets saved OpenAI-only preferences and queued retries as combined mode, keeping the paid model for supplemental searches and using local summaries with fallback off for SearXNG.
+
+The monthly news limit starts at **$10 USD**. Enter zero to block paid news calls. It covers search fees and OpenAI news generation on either path, including explicitly selected OpenAI summary fallback. Chat and other jobs are separate. Before each paid call Market Pulse reserves enough for up to 131,072 input tokens, the output limit and any allowed searches. Parallel groups share one SQLite ledger. A group can be blocked while a positive balance remains. Confirmed usage replaces its reservation. Unconfirmed costs after interruption stay reserved for that calendar month in `APP_TIMEZONE`. The limit is local to this usage database and uses estimated prices. It cannot enforce a provider-wide billing cap.
+
+For record labels and chat drafts, **Auto** uses the initial fallback order for primary LM Studio. With an OpenAI primary it tries primary and backup LM Studio. With backup LM Studio it tries primary LM Studio. Select a specific fallback for a single alternative or **Off** to keep inference on one model. Cloud options are GPT-6 Luna for economy and GPT-6.2 Sol for performance. Selecting a cloud model or allowing cloud fallback can send the job input to OpenAI. Chat to record uses its own preferences even when the conversation used a local model.
 
 **Usage and cost** opens the admin report for today, the last 7 or 30 calendar days, or this month. It groups calls by service, requested and actual model, and day. A single user action may produce several calls including tool follow-ups, corrections and fallback attempts. Health probes also count. Opening the model picker generates no completions.
 
-Costs are estimates from [OpenAI standard token pricing](https://developers.openai.com/api/docs/pricing). Input includes cached tokens, priced separately. Local inference has zero API cost. Calls missing token counts are flagged and missing cloud usage is excluded from the estimate. Tracking starts at deployment and covers this Market Pulse instance only. Stopping a browser request may still incur provider costs.
+The report separates OpenAI search actions ($0.01 each) and model tokens, including retrieved content. This month also shows news spending, reservations and available budget. Costs are estimates from [OpenAI standard pricing](https://developers.openai.com/api/docs/pricing). Input includes cached tokens, priced separately. Local inference has zero API cost. Calls missing token counts are flagged and missing cloud usage is excluded from the estimate. Tracking starts at deployment and covers this Market Pulse instance only. Stopping a browser request may still incur provider costs.
 
 ## LLM and Service Health Jobs
 

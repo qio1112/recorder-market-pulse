@@ -63,7 +63,7 @@ Market Pulse derives Qdrant query identity from this token, not from a request-b
 
 ## LLM Architecture
 
-Admins choose models from the Market Pulse catalog. Spring stores shared service preferences in MySQL. Daily market news, record labels and chat-to-record drafts initially use LM Studio, then GPT-6 Luna when configured, then the backup LM Studio. A saved preference can select GPT-6.2 Sol, specify a fallback or disable fallback. Health checks probe all configured models by default or one selected model.
+Admins choose models from the Market Pulse catalog. Spring stores shared service preferences in MySQL. Daily market news initially uses SearXNG and local summaries. Admins can add OpenAI Web Search with Luna or Sol. Record labels and chat-to-record drafts initially use LM Studio, then GPT-6 Luna when configured, then the backup LM Studio. A saved preference can select GPT-6.2 Sol, specify a fallback or disable fallback. Health checks probe all configured models by default or one selected model.
 
 Vue selects an available local model for new chats when possible. Each chat request stays on its selected model. Market Pulse streams LM Studio Chat Completions or OpenAI Responses through Spring. The authenticated usage report reads per-call metrics from the mounted Market Pulse resources directory. See [model settings and cost](scheduling-and-admin.md#llm-model-settings-and-cost).
 
@@ -78,7 +78,7 @@ Chat can use two request-scoped tools.
 - `search_records`: private semantic search over Qdrant. It is attached only for an admin request that explicitly asks for Recorder records or personal history such as notes, trades, portfolio activity, decisions, or preferences.
 - `searxng_web_search`: public/objective facts and current news.
 
-Market Pulse resolves a company or ETF exposure before issuing a news query. Search evidence comes from SearXNG MCP. The model returns a summary and article IDs, and Python reconstructs the sources from the retrieved results. See the [service guide](../market_pulse/README.md) for extension points and limits.
+Market Pulse resolves a company or ETF exposure before issuing a news query. SearXNG MCP maps article IDs back to results. Optional OpenAI Web Search checks links against tool sources and citations. Market Pulse filters both result sets by date and relevance, merges duplicates and reports the search sources. See the [service guide](../market_pulse/README.md) for extension points and limits.
 
 ## Container Networking
 

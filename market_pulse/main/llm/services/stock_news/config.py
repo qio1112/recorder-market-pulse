@@ -23,5 +23,6 @@ CONFIG = NewsSettings(
     deadline=45 * 60,
     local_timeout_floor=300,
     max_tokens=3000,
-    tools=("searxng_web_search",),
+    tools=("searxng_web_search", "web_search"),
+    max_calls=2,
 )

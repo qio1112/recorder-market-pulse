@@ -1,6 +1,7 @@
 package com.yipeng.recorder.response;
 
 import com.fasterxml.jackson.annotation.JsonProperty;
+import java.util.List;
 
 public class StockNewsArticleResponse {
 
@@ -12,6 +13,12 @@ public class StockNewsArticleResponse {
     private String summary;
     @JsonProperty("news_summary")
     private String newsSummary;
+    @JsonProperty("search_sources")
+    private List<String> searchSources = List.of();
+
+    public List<String> getSearchSources() {
+        return searchSources;
+    }
 
     public String getNewsSummary() {
         return newsSummary;

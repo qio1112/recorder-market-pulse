@@ -1,11 +1,14 @@
 import asyncio
 from types import SimpleNamespace
 
+import anyio
 import httpx
 import pytest
 from mcp.server.fastmcp import FastMCP
+from mcp.types import CallToolResult, TextContent
 
 from main.llm.tools.web_search import (
+    SearchDegraded,
     SearchUnavailable,
     SearxngMcpSearch,
     articles_from_result,
@@ -44,21 +47,60 @@ def test_authenticated_native_mcp_and_concurrent_queries(monkeypatch):
     async def run():
         search = SearxngMcpSearch("http://localhost:3000/mcp", "sample")
         async with server.session_manager.run():
-            first, second = await asyncio.gather(
-                search.search("Apple", news=True), search.search("Other")
+            first, second, third = await asyncio.gather(
+                search.search("Apple", news=True), search.search("Other"),
+                search.search("Broad", news=True, news_range=None),
             )
-            assert first == second
+            assert first == second == third
             assert first[0].publisher == "source.test"
             assert search._properties["query"]["type"] == "string"
 
     asyncio.run(run())
-    assert headers == [{"Authorization": "Bearer sample"}] * 2
-    assert sorted(calls) == [("Apple", "news", "day", "json", 10), ("Other", "", "", "json", 10)]
+    assert headers == [{"Authorization": "Bearer sample"}] * 3
+    assert sorted(calls) == [
+        ("Apple", "news", "day", "json", 10),
+        ("Broad", "news", "", "json", 10),
+        ("Other", "", "", "json", 10),
+    ]
 
 
 def test_mcp_search_requires_auth_token():
     with pytest.raises(SearchUnavailable, match="TOKEN"):
         asyncio.run(SearxngMcpSearch(auth_token="").search("sample"))
+
+
+def test_degraded_tool_response_survives_session_cleanup(monkeypatch):
+    server = FastMCP("test", stateless_http=True, json_response=False)
+
+    @server.tool()
+    def searxng_web_search(query: str) -> CallToolResult:
+        return CallToolResult(
+            isError=True,
+            content=[
+                TextContent(
+                    type="text",
+                    text=(
+                        f'🔍 Search Degraded: No results for "{query}", and these engines failed: '
+                        "bing news (parsing error), reuters (Suspended: HTTP error)."
+                    ),
+                )
+            ],
+        )
+
+    app = server.streamable_http_app()
+    real_client = httpx.AsyncClient
+    monkeypatch.setattr(
+        httpx, "AsyncClient", lambda **kw: real_client(transport=httpx.ASGITransport(app=app), **kw)
+    )
+
+    async def run():
+        async with server.session_manager.run():
+            search = SearxngMcpSearch("http://localhost:3000/mcp", "sample")
+            with pytest.raises(SearchDegraded) as exc:
+                await search.search("NASDAQ-100 market news", news=True)
+            assert "NASDAQ" not in str(exc.value)
+
+    asyncio.run(run())
 
 
 def test_parse_json_text_empty_and_tool_failure():
@@ -90,17 +132,23 @@ def test_mcp_discovery_restarts_after_timeout(monkeypatch):
         if not calls:
             calls.append("timeout")
             raise TimeoutError
-        yield object(), object(), None
+        writer, read = anyio.create_memory_object_stream(1)
+        write, receiver = anyio.create_memory_object_stream(1)
+        async with writer, receiver:
+            yield read, write, None
+            # A notification emitted during DELETE must still have a live receiver.
+            await writer.send("closing")
 
     class Session:
-        def __init__(self, *args):
-            pass
+        def __init__(self, read, write):
+            self.read, self.write = read, write
 
         async def __aenter__(self):
             return self
 
         async def __aexit__(self, *exc):
-            pass
+            await self.read.aclose()
+            await self.write.aclose()
 
         async def list_tools(self):
             calls.append("discovery")
@@ -136,6 +184,8 @@ def test_bing_news_metadata_supplies_publication_age_and_publisher():
                     "url": "https://example.test/news",
                     "publishedDate": None,
                     "metadata": "5 hours ago | Test publisher",
+                    "engine": "bing news",
+                    "engines": ["bing news", "duckduckgo news", "untrusted"],
                 },
                 {
                     "title": "Dated news",
@@ -148,4 +198,6 @@ def test_bing_news_metadata_supplies_publication_age_and_publisher():
     )
     first, second = articles_from_result(result, 10)
     assert first.publish_time == "5 hours ago" and first.publisher == "Test publisher"
+    assert first.engines == ["Bing News", "DuckDuckGo News"]
+    assert not second.engines
     assert second.publish_time == "2026-04-01"

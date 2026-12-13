@@ -14,6 +14,7 @@ import org.springframework.test.web.client.MockRestServiceServer;
 import org.springframework.web.client.RestTemplate;
 
 import java.io.ByteArrayOutputStream;
+import java.math.BigDecimal;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.Map;
@@ -28,11 +29,47 @@ import static org.springframework.test.web.client.response.MockRestResponseCreat
 class LlmPreferenceTests {
     private final LlmPreferenceRepository repo = mock(LlmPreferenceRepository.class);
     private final LlmPreferenceService service = new LlmPreferenceService(repo);
-    private final Set<String> ids = Set.of("local", "cloud");
+    private final Set<String> ids = Set.of("local", "cloud", "gpt-6-luna", "gpt-6.2-sol");
+
+    @Test
+    void defaultsToLocalSearchAndMigratesOldOpenAiPreferences() {
+        assertEquals(Route.NEWS, service.get("stock_news"));
+        when(repo.findById("stock_news")).thenReturn(Optional.of(new LlmPreference("stock_news", Route.DEFAULT)));
+        assertEquals(Route.NEWS, service.get("stock_news"));
+        when(repo.findById("stock_news")).thenReturn(Optional.of(
+                new LlmPreference("stock_news", new Route("local", "none"))));
+        assertEquals(new Route("local", "none", "searxng", BigDecimal.TEN), service.get("stock_news"));
+        var legacy = new Route("gpt-6.2-sol", "none", "openai", BigDecimal.ONE);
+        when(repo.findById("stock_news")).thenReturn(Optional.of(new LlmPreference("stock_news", legacy)));
+        assertEquals(new Route("local", "none", "combined", BigDecimal.ONE, "gpt-6.2-sol"),
+                service.get("stock_news"));
+    }
+
+    @Test
+    void validatesCombinedSearchAndBudget() {
+        var settings = service.settings();
+        for (var route : new Route[]{
+                new Route("local", "none", "openai", BigDecimal.TEN),
+                new Route("gpt-6-luna", "auto", "openai", BigDecimal.TEN),
+                new Route("gpt-6-luna", "none", "unknown", BigDecimal.TEN),
+                new Route("local", "none", "combined", BigDecimal.TEN),
+                new Route("local", "none", "combined", BigDecimal.TEN, "local"),
+                new Route("local", "none", "searxng", BigDecimal.TEN, "gpt-6-luna"),
+                new Route("gpt-6-luna", "none", "searxng", BigDecimal.valueOf(-1)),
+                new Route("gpt-6-luna", "none", "searxng", new BigDecimal("0.001"))}) {
+            settings.put("stock_news", route);
+            assertThrows(InvalidRequestException.class, () -> service.save(settings, ids));
+        }
+        verify(repo, never()).saveAll(any());
+        var sol = new Route("local", "none", "combined", BigDecimal.ZERO, "gpt-6.2-sol");
+        settings.put("stock_news", sol);
+        assertEquals(sol, service.save(settings, ids).get("stock_news"));
+        assertEquals(sol, new LlmPreference("stock_news", sol).route());
+    }
 
     @Test
     void savedModelsOverrideDefaultsPerService() {
-        var cloud = new Route("cloud", "none");
+        var cloud = new Route("cloud", "none", "searxng", BigDecimal.TEN);
         when(repo.findById("stock_news")).thenReturn(Optional.of(new LlmPreference("stock_news", cloud)));
         var settings = service.settings();
         assertEquals(Map.of("stock_news", cloud, "record_labels", Route.DEFAULT, "chat_record", Route.DEFAULT, "health", Route.ALL_PROBES), settings);

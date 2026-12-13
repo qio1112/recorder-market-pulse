@@ -16,6 +16,18 @@ from main.llm.services.stock_news.retrieval import query_for, select_articles
 from main.llm.tools.web_search import SearchUnavailable
 
 
+@pytest.fixture(autouse=True)
+def local_catalog(runtime):
+    runtime.providers = [p.model_copy(update={"key": p.name}) for p in runtime.providers]
+
+
+def searxng_request(**kwargs):
+    return StockNewsRequest(
+        routing={"primary": "primary", "fallback": "secondary", "searchProvider": "searxng"},
+        **kwargs,
+    )
+
+
 def profile(symbol):
     data = {
         "MSFT": ("EQUITY", "Microsoft Corporation", ""),
@@ -95,6 +107,17 @@ def test_filter_dates_relevance_and_duplicates():
     ) == [good]
 
 
+def test_msft_question_with_a_current_development_survives_background_filter():
+    news = NewsArticle(
+        title="What is neuralese? Why Microsoft is worried about how AI agents communicate",
+        link="https://sample.test/current", publish_time="2026-04-01",
+    )
+    background = news.model_copy(update={"title": "What is Microsoft?", "link": "https://sample.test/info"})
+    assert select_articles(
+        profile("MSFT"), [background, news], datetime(2026, 4, 1, tzinfo=timezone.utc), 5, CONFIG
+    ) == [news]
+
+
 class Search:
     def __init__(self):
         self.queries = []
@@ -131,7 +154,7 @@ def test_mixed_batch_preserves_order_and_evidence(runtime):
         ]
         * 4
     )
-    request = StockNewsRequest(
+    request = searxng_request(
         symbols=["MSFT", "spy", "AMD", "QQQ", "SPY", "BOND", "UNKNOWN"], max_workers=2
     )
     response = asyncio.run(registry.run("stock_news", request))
@@ -152,14 +175,14 @@ def test_all_unresolved_and_mcp_failure_are_errors(runtime):
         runtime=runtime, web=search, resolver=ProfileResolver(search, fetch=profile)
     )
     with pytest.raises(RuntimeError, match="verified"):
-        asyncio.run(registry.run("stock_news", StockNewsRequest(symbols=["UNKNOWN"])))
+        asyncio.run(registry.run("stock_news", searxng_request(symbols=["UNKNOWN"])))
 
     async def fail(*args, **kwargs):
         raise SearchUnavailable("offline")
 
     search.search = fail
     with pytest.raises(SearchUnavailable):
-        asyncio.run(registry.run("stock_news", StockNewsRequest(symbols=["AMD"])))
+        asyncio.run(registry.run("stock_news", searxng_request(symbols=["AMD"])))
     assert not runtime.client.calls
 
 
@@ -218,9 +241,9 @@ def test_repeated_retrieval_shared_across_two_etfs(runtime):
     search = Search()
     registry = build_registry(runtime=runtime, web=search, resolver=SameIndex())
     runtime.client.script.extend([Turn('{"stories":[{"article_id":1,"summary":"Stocks moved."}]}')] * 2)
-    result = asyncio.run(registry.run("stock_news", StockNewsRequest(symbols=["SPY", "VOO"])))
+    result = asyncio.run(registry.run("stock_news", searxng_request(symbols=["SPY", "VOO"])))
     assert [s.symbol for s in result.summaries] == ["SPY", "VOO"]
-    assert search.queries == [("S&P 500 market news", True), ("S&P 500", True)]
+    assert search.queries == [("S&P 500", True), ("S&P 500 market news", True)]
 
 
 def test_news_generation_limit_is_independent_from_search(runtime, monkeypatch):
@@ -249,7 +272,7 @@ def test_news_generation_limit_is_independent_from_search(runtime, monkeypatch):
         return Turn('{"stories":[{"article_id":1,"summary":"Source summary."}]}')
 
     runtime.client.complete = generate
-    asyncio.run(registry.run("stock_news", StockNewsRequest(symbols=["AMD", "MSFT", "QQQ", "SPY"])))
+    asyncio.run(registry.run("stock_news", searxng_request(symbols=["AMD", "MSFT", "QQQ", "SPY"])))
     assert calls == 4
     assert search.peak > 1
 
@@ -302,7 +325,7 @@ def test_model_cannot_fill_a_daily_brief_with_background(runtime, summary, ids):
     runtime.client.script.append(
         Turn(json.dumps(dict(stories=[dict(summary=summary, article_id=i) for i in ids])))
     )
-    result = asyncio.run(registry.run("stock_news", StockNewsRequest(symbols=["MSFT"])))
+    result = asyncio.run(registry.run("stock_news", searxng_request(symbols=["MSFT"])))
     item = result.summaries[0]
     assert item.summary.startswith("No verified news for ")
     assert item.articles == [] and item.article_count == 0
@@ -320,7 +343,7 @@ def test_daily_search_filters_undated_and_older_news_even_on_supplemental_search
 
         async def search(self, query, *, news, news_range, limit):
             self.calls.append((query, news_range))
-            if news_range == "day":
+            if news_range == "week":
                 return [
                     NewsArticle(title="Microsoft company profile", publish_time="10 minutes ago"),
                     NewsArticle(title="Microsoft announced dividends"),
@@ -340,8 +363,8 @@ def test_daily_search_filters_undated_and_older_news_even_on_supplemental_search
     runtime.client.script.append(
         Turn('{"stories":[{"article_id":1,"summary":"Microsoft released a patch."}]}')
     )
-    response = asyncio.run(service.run(StockNewsRequest(symbols=["MSFT"]), context))
-    assert feed.calls == [("Microsoft Corporation business news", "day"), ("Microsoft", "week")]
+    response = asyncio.run(service.run(searxng_request(symbols=["MSFT"]), context))
+    assert feed.calls == [("Microsoft", "week"), ("Microsoft news", None)]
     payload = json.loads(runtime.client.calls[0]["messages"][1]["content"])
     assert payload["today"] == "2026-12-12"
     assert [r["title"] for r in payload["results"]] == ["Microsoft released a patch"]
@@ -399,7 +422,7 @@ def test_story_ids_pair_paragraphs_with_their_own_sources_across_midnight(runtim
         )
     )
     result = asyncio.run(
-        service.run(StockNewsRequest(symbols=["MSFT"], reporting_date="2026-12-12"), context)
+        service.run(searxng_request(symbols=["MSFT"], reporting_date="2026-12-12"), context)
     )
     item = result.summaries[0]
     assert len(runtime.client.calls) == 1
@@ -438,7 +461,7 @@ def test_concurrent_groups_share_worker_and_inference_limits(runtime, monkeypatc
     async def run():
         return await asyncio.gather(
             *(
-                registry.run("stock_news", StockNewsRequest(symbols=group))
+                registry.run("stock_news", searxng_request(symbols=group))
                 for group in [["MSFT", "AMD"], ["SPY", "QQQ"]]
             )
         )

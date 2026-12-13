@@ -1,4 +1,8 @@
-use_default_settings: true
+use_default_settings:
+  engines:
+    # Reuters repeatedly returned HTTP 401. Bing News still supplies week results.
+    remove:
+      - reuters
 
 general:
   instance_name: Recorder Search

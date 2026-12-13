@@ -45,7 +45,7 @@ The frontend must never call Market Pulse port 8000 or internal Compose service 
 
 `RecordDetail.vue` and `AdminLlmChatPage.vue` share `FormattedText.vue`. It uses `markdown-it` through `src/utils/formattedText.js` to render headings, emphasis, lists, blockquotes, horizontal rules, inline and fenced code, Markdown links and pipe tables. Wide tables and code blocks scroll independently on narrow screens. Record content uses the page's vertical scroll.
 
-The renderer disables raw HTML and renders image descriptions without fetching images. HTTP and HTTPS links open in a new tab with `noopener noreferrer`. Standalone news URLs keep their original line and punctuation. The stored text and the Markdown copied from a reply stay unchanged.
+The renderer disables raw HTML and renders image descriptions without fetching images. HTTP and HTTPS links open in a new tab with `noopener noreferrer`. Market news records show bold tickers and italic search labels under individual article links. Standalone news URLs keep their original line and punctuation. The stored text and the Markdown copied from a reply stay unchanged.
 
 Record components should treat Qdrant indexing as eventually consistent. Save/delete succeeds after Spring persistence and durable job creation; the frontend does not wait for vector maintenance.
 
@@ -67,7 +67,7 @@ When extending the response contract, update both `normalizeStoredMessage` and `
 
 ## Admin Tools
 
-`LlmSettings.vue` appears before Other Jobs. It loads the model catalog and saved preferences, then saves all rows together. The Usage and cost link opens `LlmUsagePage.vue`. See [admin controls](scheduling-and-admin.md#llm-model-settings-and-cost) for routing and reporting behavior.
+`LlmSettings.vue` appears before Other Jobs. It loads the model catalog and saved preferences, then saves all rows together. Daily market news offers SearXNG only or SearXNG with OpenAI Web Search. The supplemental model selector appears only in combined mode. Both modes retain the SearXNG summary model, fallback and monthly USD limit. The Usage and cost link opens `LlmUsagePage.vue` with separate token charges, search fees and the current month’s news budget. See [admin controls](scheduling-and-admin.md#llm-model-settings-and-cost) for routing and reporting behavior.
 
 `AdminToolsPage.vue` uses `AdminToolsService.js` to display:
 

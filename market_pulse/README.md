@@ -35,7 +35,7 @@ Chat streams partial text and tool status through the optional async event callb
 
 ## News processing
 
-Spring reads the tracked list through `GET /news/symbols` and submits separate `POST /news/stock-summary` requests with up to three symbols and a shared `reporting_date`. The aggregate API can still omit both fields. Each returned article pairs `news_summary` with its original `link` and retains the snippet in `summary`.
+Spring reads the tracked list through `GET /news/symbols` and submits separate `POST /news/stock-summary` requests with up to three symbols and a shared `reporting_date`. The aggregate API can omit both fields. SearXNG searches each verified symbol and defaults to local summaries. Combined mode adds OpenAI Web Search with Luna or Sol and merges the results. Each article pairs `news_summary` with its original `link` and `search_sources`. See [news processing](../docs/market-pulse.md#stock-news) for routing, validation and budget behavior.
 
 The default process limits allow four concurrent symbol workflows and two concurrent model calls across all groups. Local news calls get a minimum timeout of five minutes. See [job settings](../docs/scheduling-and-admin.md#market-news-job) for the full timeout and concurrency configuration.
 

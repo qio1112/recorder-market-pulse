@@ -39,7 +39,7 @@ class Session:
         self.provider = self.model = None
         self.private = False
 
-    async def turn(self, messages: list[dict], *, tools=(), schema=None) -> Turn:
+    async def turn(self, messages: list[dict], *, tools=(), schema=None, web_search_limit=0) -> Turn:
         if len(json.dumps(messages, ensure_ascii=False)) > self.settings.input_chars:
             raise ValueError("Model input exceeds service limit")
         if self.turns >= self.settings.turns:
@@ -57,6 +57,16 @@ class Session:
                 config = config.model_copy(update={"timeout_seconds": self.settings.local_timeout_floor})
             start = monotonic()
             model, result, status = config.model, None, "error"
+            max_tokens = min(self.settings.max_tokens, remaining)
+            reservation = None
+            rejected = False
+            if config.name == "openai" and self.context.news_budget_usd is not None:
+                if self.usage is None:
+                    raise RuntimeError("News usage tracking is required")
+                reservation = await asyncio.to_thread(
+                    self.usage.reserve_news, self.context.news_budget_usd, self.providers[0].model,
+                    model, config.key != self.providers[0].key, max_tokens, web_search_limit,
+                )
             attempt = asyncio.timeout(self.settings.attempt_timeout)
             try:
                 # Discovery and generation share a wall-clock limit even if the SDK
@@ -67,11 +77,13 @@ class Session:
                         config,
                         model,
                         messages,
-                        min(self.settings.max_tokens, remaining),
+                        max_tokens,
                         [tool.definition() for tool in tools],
                         schema,
                     )
-                    if self.stream:
+                    if web_search_limit:
+                        result = await self.client.complete(*args, web_search_limit=web_search_limit)
+                    elif self.stream:
                         try:
                             result = await self.client.complete(*args, emit=self.context.emit)
                         except UnsupportedStream:
@@ -87,6 +99,7 @@ class Session:
                 status = "cancelled"
                 raise
             except Exception as exc:
+                rejected = getattr(exc, "status_code", None) in {400, 401, 403, 404, 422, 429}
                 if not attempt.expired() and not is_provider_unavailable(exc):
                     raise
                 log.warning(
@@ -117,6 +130,8 @@ class Session:
                             config.key != self.providers[0].key,
                             monotonic() - start,
                             result,
+                            reservation,
+                            rejected,
                         )
                     except Exception:
                         log.exception("Unable to record model usage")

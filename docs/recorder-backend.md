@@ -60,7 +60,7 @@ All routes under `/api/llm` require an admin.
 - `GET /usage?period=month` forwards the report request. Accepted periods are `1`, `7`, `30` and `month`.
 - `POST /chat/stream` forwards the selected `model` and messages. The gateway flushes newline-delimited JSON as bytes arrive, with a 10-second connect timeout and a 240-second read timeout. Disable proxy buffering along this path.
 
-Spring attaches the saved route to label, chat draft and news requests. `CronService` captures the route once for the news run so groups and their retries agree. See [admin settings](scheduling-and-admin.md#llm-model-settings-and-cost).
+Spring attaches the saved route to label, chat draft and news requests. The news route adds `searchProvider`, optional `supplementalModel` and `monthlyBudgetUsd` to the existing model fields. Hibernate schema update adds nullable columns to `llm_preference`. `CronService` captures the route once for the news run so groups and their retries agree. See [admin settings](scheduling-and-admin.md#llm-model-settings-and-cost).
 
 ### `POST /chat`
 
@@ -130,7 +130,7 @@ See [Scheduling and Admin Operations](./scheduling-and-admin.md) for lifecycle d
 
 `MarketNewsSummaryRecordJobHandler` and the manual creation path use `CronService`. Spring takes the manual selection or fetches the default list from Market Pulse `GET /news/symbols`, sorts and partitions the symbols in threes, and calls `POST /news/stock-summary` concurrently for the groups. Both endpoints require a system `llm` token. The separate aggregate news endpoint still accepts the default list.
 
-The coordinator takes completed responses in arrival order and checks each group against its assignment. It writes one public record per group through `RecordService`, then requests its Qdrant upsert. The record contains each symbol followed by alternating `articles[].news_summary` paragraphs and original URL lines. A symbol without stories uses its summary notice.
+The coordinator takes completed responses in arrival order and checks each group against its assignment. It writes one public record per group through `RecordService`, then requests its Qdrant upsert. Each section begins with the symbol in bold. Each `articles[].news_summary` paragraph has its own original URL line. When `articles[].search_sources` is present, the record lists the search engines below that article’s URL in either search mode. A symbol without stories uses its summary notice.
 
 On partial failure, `JobExecutionService` carries the plan and saved IDs into the automatic retry. See [Market-news job limits](scheduling-and-admin.md#market-news-job) for timeouts and concurrency.
 

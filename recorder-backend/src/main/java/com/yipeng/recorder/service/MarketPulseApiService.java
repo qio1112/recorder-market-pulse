@@ -326,7 +326,7 @@ public class MarketPulseApiService {
 
     public StockNewsSummaryResponse getStockNewsSummary(List<String> symbols, String reportingDate, Route route) {
         return getStockNewsSummary(Map.of("symbols", symbols, "reporting_date", reportingDate,
-                "routing", route == null ? newsRoute() : route));
+                "routing", route == null ? newsRoute() : route.forNews()));
     }
 
     private StockNewsSummaryResponse getStockNewsSummary(Map<String, Object> payload) {

@@ -35,6 +35,7 @@ class Context:
     emit: Callable[[dict], Awaitable[None]] | None = None
     now: datetime = field(default_factory=lambda: datetime.now().astimezone())
     trace: str = field(default_factory=lambda: uuid4().hex[:12])
+    news_budget_usd: float | None = None
 
 
 class Service[In, Out](Protocol):
@@ -72,6 +73,8 @@ class Turn:
     outputs: int | None = None
     cached: int = 0
     reasoning: list[dict] = field(default_factory=list)
+    searches: int = 0
+    sources: set[str] = field(default_factory=set)
 
 
 class ModelClient(Protocol):
@@ -85,6 +88,7 @@ class ModelClient(Protocol):
         schema: type[BaseModel] | None,
         *,
         emit: Callable[[dict], Awaitable[None]] | None = None,
+        web_search_limit: int = 0,
     ) -> Turn: ...
 
     async def close(self) -> None: ...

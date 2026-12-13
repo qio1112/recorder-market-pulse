@@ -21,6 +21,11 @@
           <span>{{ title }}</span><strong>{{ value }}</strong>
         </article>
       </div>
+      <p v-if="period === 'month' && budget != null" class="workspace-panel">
+        OpenAI news this month · {{ money(news.cost) }} spent of {{ money(budget) }}
+        <span v-if="news.reserved"> · {{ money(news.reserved) }} reserved for pending or unconfirmed calls</span>
+        · {{ money(Math.max(0, budget - news.cost - news.reserved)) }} available
+      </p>
       <p v-if="!report.rows.length" class="workspace-panel">No model calls recorded for this period.</p>
       <section v-for="table in tables" :key="table.title" class="workspace-panel">
         <h2>{{ table.title }}</h2>
@@ -28,7 +33,7 @@
           <table>
             <thead><tr><th>{{ table.key }}</th><th v-if="table.byModel">Requested → Used</th>
               <th>Calls</th><th>Input</th><th>Cached</th><th>Output</th><th>Avg. time</th>
-              <th>Fallbacks</th><th>Errors</th><th>Stopped</th><th>Est. USD</th>
+              <th>Fallbacks</th><th>Errors</th><th>Stopped</th><th>Searches</th><th>Search fees</th><th>Tokens USD</th><th>Est. USD</th>
             </tr></thead>
             <tbody>
               <tr v-for="row in table.rows" :key="row.key">
@@ -38,23 +43,25 @@
                 </td>
                 <td>{{ number(row.calls) }}</td><td>{{ number(row.inputs) }}</td><td>{{ number(row.cached) }}</td>
                 <td>{{ number(row.outputs) }}</td><td>{{ (row.seconds / row.calls).toFixed(1) }}s</td>
-                <td>{{ row.fallbacks }}</td><td>{{ row.errors }}</td><td>{{ row.cancelled }}</td><td>{{ money(row.cost) }}</td>
+                <td>{{ row.fallbacks }}</td><td>{{ row.errors }}</td><td>{{ row.cancelled }}</td>
+                <td>{{ number(row.searches) }}</td><td>{{ money(row.search_cost) }}</td>
+                <td>{{ money(row.token_cost) }}</td><td>{{ money(row.cost) }}</td>
               </tr>
             </tbody>
           </table>
         </div>
       </section>
-      <p v-if="totals.missing" class="warning">{{ totals.missing }} calls lack full token counts. {{ totals.unpriced }} OpenAI calls are excluded from the estimate.</p>
+      <p v-if="totals.missing" class="warning">{{ totals.missing }} calls lack full token counts. Token charges for {{ totals.unpriced }} OpenAI calls are unknown.</p>
       <p class="workspace-muted">Counts include tool follow-ups, corrections and health probes. Cached tokens are part of input.
-        Estimates use standard OpenAI token rates. Local inference has no API charge. Usage starts when tracking is enabled.</p>
+        Estimates include standard OpenAI token rates and $0.01 per OpenAI search. Local inference and SearXNG have no API charge.</p>
     </template>
   </section>
 </template>
 <script>
-import { getUsage, serviceNames } from '../api/LlmService'
-const fields = ['calls','inputs','outputs','cached','seconds','fallbacks','errors','cancelled','cost','missing','unpriced'];
+import { getUsage, getModelSettings, serviceNames } from '../api/LlmService'
+const fields = ['calls','inputs','outputs','cached','seconds','fallbacks','errors','cancelled','cost','missing','unpriced','searches','search_cost','token_cost','reserved'];
 function combine(rows) {
-  return Object.fromEntries(fields.map(key => [key, rows.reduce((sum, r) => sum + r[key], 0)]));
+  return Object.fromEntries(fields.map(key => [key, rows.reduce((sum, r) => sum + (r[key] ?? 0), 0)]));
 }
 function group(rows, byModel) {
   const groups = new Map();
@@ -69,13 +76,15 @@ function group(rows, byModel) {
   }));
 }
 export default {
-  data: () => ({period:'month', report:null, loading:true, error:false}),
+  data: () => ({period:'month', report:null, budget:null, loading:true, error:false}),
   mounted() { this.load(); },
   computed: {
     totals() { return combine(this.report.rows); },
+    news() { return combine(this.report.rows.filter(r => r.service === 'stock_news' && r.provider === 'openai')); },
     metrics() {
       const r = this.totals;
       return {'Estimated cost':this.money(r.cost), 'Model calls': this.number(r.calls),
+        'Search fees':this.money(r.search_cost), 'Token cost':this.money(r.token_cost),
         'Input tokens':this.number(r.inputs), 'Output tokens':this.number(r.outputs)};
     },
     tables() {
@@ -92,7 +101,13 @@ export default {
     async load() {
       this.loading = true;
       this.error = false;
-      try { this.report = await getUsage(this.period); }
+      try {
+        const [report, settings] = await Promise.all([
+          getUsage(this.period), this.period === 'month' ? getModelSettings().catch(() => null) : null
+        ]);
+        this.report = report;
+        this.budget = settings?.stock_news?.monthlyBudgetUsd;
+      }
       catch { this.error = true; }
       finally { this.loading = false; }
     }

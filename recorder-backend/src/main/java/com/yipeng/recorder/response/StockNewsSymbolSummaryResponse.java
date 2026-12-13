@@ -14,6 +14,18 @@ public class StockNewsSymbolSummaryResponse {
     @JsonProperty("article_count")
     private Integer articleCount;
     private List<StockNewsArticleResponse> articles = new ArrayList<>();
+    @JsonProperty("searched_with")
+    private List<String> searchedWith = List.of();
+    @JsonProperty("unavailable_searches")
+    private List<String> unavailableSearches = List.of();
+
+    public List<String> getSearchedWith() {
+        return searchedWith;
+    }
+
+    public List<String> getUnavailableSearches() {
+        return unavailableSearches;
+    }
 
     public String getSymbol() {
         return symbol;

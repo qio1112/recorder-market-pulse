@@ -56,6 +56,19 @@ class CronServiceMarketNewsTests {
     }
 
     @Test
+    void budgetFailureIsVisibleAndDoesNotCreateAnEmptyRecord() {
+        var plan = cron.planMarketNews(false, List.of("AMD"));
+        when(market.getStockNewsSummary(List.of("AMD"), plan.date(), plan.routing()))
+                .thenThrow(new org.springframework.web.client.HttpClientErrorException(
+                        org.springframework.http.HttpStatus.PAYMENT_REQUIRED));
+        var failure = assertThrows(JobCheckException.class, () -> cron.createMarketNewsRecords(plan, 30));
+        assertEquals(Map.of("AMD", "Insufficient monthly OpenAI news budget"),
+                failure.getDetails().get("failureReasons"));
+        assertEquals(List.of(), failure.getDetails().get("noNewsSymbols"));
+        verifyNoInteractions(records);
+    }
+
+    @Test
     void groupRequestsUseScopedTokensAndCarryTheOriginalDate() {
         var auth = mock(MarketPulseAuthTokenService.class);
         when(auth.issueSystemToken("llm")).thenReturn("list-token", "group-token");
@@ -71,14 +84,17 @@ class CronServiceMarketNewsTests {
         server.expect(requestTo("http://pulse/news/stock-summary")).andExpect(method(HttpMethod.POST))
                 .andExpect(header("Authorization", "Bearer group-token"))
                 .andExpect(content().json("""
-                        {"symbols":["AMD"],"reporting_date":"2026-12-11"}
+                        {"symbols":["AMD"],"reporting_date":"2026-12-11",
+                         "routing":{"primary":"local","fallback":"none","searchProvider":"combined","monthlyBudgetUsd":10,
+                                    "supplementalModel":"gpt-6-luna"}}
                         """))
                 .andRespond(withSuccess("""
                         {"model":"local","summaries":[{"symbol":"AMD","articles":[
                           {"news_summary":"News.","link":"https://example.org/story"}]}]}
                         """, MediaType.APPLICATION_JSON));
 
-        var response = gateway.getStockNewsSummary(gateway.getTrackedNewsSymbols(), "2026-12-11", Route.DEFAULT);
+        var response = gateway.getStockNewsSummary(gateway.getTrackedNewsSymbols(), "2026-12-11",
+                new Route("gpt-6-luna", "none", "openai", java.math.BigDecimal.TEN));
         assertEquals("News.", response.getSummaries().get(0).getArticles().get(0).getNewsSummary());
         verify(builder).setReadTimeout(java.time.Duration.ofMinutes(46));
         server.verify();
@@ -92,14 +108,16 @@ class CronServiceMarketNewsTests {
                 {
                   "generated_at": "2026-12-11T21:30:00-05:00",
                   "summaries": [
-                    {"symbol":"SPY","summary":"Aggregate should be omitted.","articles":[
-                      {"news_summary":"The index\\nrose.","link":"https://news.example/shared"},
-                      {"news_summary":"Other news.","link":"http://news.example/index"}]},
-                    {"symbol":"AMD","summary":"Results released.","articles":[
-                      {"link":" https://news.example/results?a=1&b=2 "}, null, {}, {"link":" "},
+                    {"symbol":"SPY","summary":"Aggregate should be omitted.",
+                     "searched_with":["SearXNG","OpenAI Web Search"],"articles":[
+                      {"search_sources":["SearXNG (Bing News)"],"news_summary":"The index\\nrose.","link":"https://news.example/shared"},
+                      {"search_sources":["OpenAI Web Search"],"news_summary":"Other news.","link":"http://news.example/index"}]},
+                    {"symbol":"AMD","summary":"Results released.","searched_with":["SearXNG"],"articles":[
+                      {"link":" https://news.example/results?a=1&b=2 ","search_sources":["SearXNG"]}, null, {}, {"link":" "},
                       {"link":"https://news.example/shared"}, {"link":"https://news.example/shared"},
                       {"link":"not a link"}, {"link":"https://news.example/bad\\nextra row"}]},
-                    {"symbol":"MSFT","summary":"No verified news for 2026-12-11.","articles":null}
+                    {"symbol":"MSFT","searched_with":["SearXNG"],"unavailable_searches":["OpenAI Web Search"],
+                     "summary":"No verified news for 2026-12-11.","articles":null}
                   ]
                 }
                 """, StockNewsSummaryResponse.class));
@@ -116,20 +134,23 @@ class CronServiceMarketNewsTests {
         assertEquals("""
                 Generated at: 2026-12-11T21:30:00-05:00
 
-                AMD
+                **AMD**
                 Results released.
                 https://news.example/results?a=1&b=2
+                *Via SearXNG*
                 https://news.example/shared
 
-                MSFT
+                **MSFT**
                 No verified news for 2026-12-11.
 
-                SPY
+                **SPY**
                 The index rose.
                 https://news.example/shared
+                *Via SearXNG (Bing News)*
 
                 Other news.
-                http://news.example/index""", saved.getValue().getContent());
+                http://news.example/index
+                *Via OpenAI Web Search*""", saved.getValue().getContent());
     }
 
     @Test

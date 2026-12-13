@@ -2,6 +2,15 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { renderFormattedText as render } from '../src/utils/formattedText.js';
 
+test('market news highlights the ticker and keeps engine labels outside the article link', () => {
+  const html = render([
+    '**MSFT**', 'An update.',
+    'https://news.example/story', '*Via SearXNG (Bing News)*'
+  ].join('\n'));
+  assert.ok(html.includes('<strong>MSFT</strong><br>\nAn update.'));
+  assert.ok(html.includes('https://news.example/story</a><br>\n<em>Via SearXNG (Bing News)</em>'));
+});
+
 test('news URLs retain punctuation, query strings and line breaks', () => {
   const first = 'https://news.example/story?a=1&b=2#update';
   const second = 'http://news.example/two_(story)_x_.';

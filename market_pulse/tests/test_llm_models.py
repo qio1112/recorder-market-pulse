@@ -267,3 +267,42 @@ def test_structured_sol_request_and_job_fallback(runtime, tmp_path, monkeypatch)
     assert len(rows) == 2 and sum(r["fallbacks"] for r in rows) == 1
     assert all(r["requested"] == "gemma" for r in rows)
     assert sum(r["errors"] for r in rows) == 1
+
+
+def test_news_budget_serializes_workers_and_upgrades_usage(tmp_path, monkeypatch):
+    import sqlite3
+    from concurrent.futures import ThreadPoolExecutor
+    from contextlib import closing
+    from datetime import datetime, timezone
+
+    from main.llm.runtime.usage import NewsBudgetExceeded
+
+    monkeypatch.setenv("APP_TIMEZONE", "UTC")
+    path = tmp_path / "calls.db"
+    with closing(sqlite3.connect(path)) as db, db:
+        db.execute("""CREATE TABLE calls(day TEXT, service TEXT, requested TEXT, provider TEXT,
+                   model TEXT, status TEXT, fallback INTEGER, duration REAL, inputs INTEGER,
+                   outputs INTEGER, cached INTEGER, cost REAL)""")
+        db.execute("INSERT INTO calls VALUES (?, 'chat','local','local','local','ok',0,1,5,2,0,0)",
+                   (datetime.now(timezone.utc).date().isoformat(),))
+    store = UsageStore(path)
+    assert store.report("month")["rows"][0]["searches"] == 0
+    model = "gpt-6-luna"
+
+    def reserve(_):
+        try:
+            return UsageStore(path).reserve_news(.05, model, model, False, 3000, 2)
+        except NewsBudgetExceeded:
+            return None
+
+    with ThreadPoolExecutor(max_workers=5) as pool:
+        holds = list(filter(None, pool.map(reserve, range(5))))
+    assert len(holds) == 1
+    store.record("stock_news", model, "openai", model, "ok", False, 1,
+                 Turn("", inputs=1000, outputs=100, searches=1), holds[0])
+    second = reserve(None)
+    assert second
+    store.record("stock_news", model, "openai", model, "cancelled", False, 1, None, second)
+    assert reserve(None) is None
+    row = next(r for r in store.report("month")["rows"] if r["service"] == "stock_news")
+    assert row["calls"] == 2 and row["reserved"] > .03 and row["searches"] == 1

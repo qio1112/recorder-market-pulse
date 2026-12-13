@@ -46,16 +46,23 @@ class InvalidCompletion(ValueError):
         self.turn = turn
 
 
-async def cloud(client, model, messages, max_tokens, tools, schema, emit):
+async def cloud(client, model, messages, max_tokens, tools, schema, emit, web_search_limit=0):
     options = dict(
         model=model,
         input=response_input(messages),
         max_output_tokens=max_tokens,
-        reasoning={"effort": "none" if model == "gpt-6-luna" else "low"},
+        reasoning={"effort": "none" if model == "gpt-6-luna" and not web_search_limit else "low"},
         store=False,
         include=["reasoning.encrypted_content"],
     )
-    if tools:
+    if web_search_limit:
+        options.update(
+            tools=[{"type": "web_search", "external_web_access": True}],
+            tool_choice="required",
+            max_tool_calls=web_search_limit,
+            include=["web_search_call.action.sources"],
+        )
+    elif tools:
         options["tools"] = [dict(type="function", strict=False, **t["function"]) for t in tools]
     if schema:
         options["text"] = {"format": dict(type="json_schema", **schema_format(schema))}
@@ -72,6 +79,24 @@ async def cloud(client, model, messages, max_tokens, tools, schema, emit):
     if not response:
         raise ValueError("Interrupted OpenAI stream")
     turn = read_usage(Turn(""), response.usage, True)
+    if web_search_limit:
+        # Charge search actions even when the final generation was interrupted.
+        calls = [item for item in response.output or [] if item.type == "web_search_call"]
+        for call in calls:
+            action = getattr(call, "action", None)
+            if getattr(action, "type", None) == "search":
+                turn.searches += 1
+                turn.sources.update(s.url for s in action.sources or [] if s.type == "url")
+        if not turn.searches or len(calls) > web_search_limit or any(
+            call.status != "completed" for call in calls
+        ):
+            raise InvalidCompletion("Missing or unsuccessful web search", turn)
+        for item in response.output:
+            if item.type == "message":
+                for part in item.content:
+                    turn.sources.update(
+                        a.url for a in getattr(part, "annotations", None) or [] if a.type == "url_citation"
+                    )
     if response.status != "completed":
         raise InvalidCompletion("Incomplete OpenAI response", turn)
     turn.content = response.output_text
@@ -150,7 +175,9 @@ class OpenAIClient:
             await client.close()
         self.clients.clear()
 
-    async def complete(self, provider, model, messages, max_tokens, tools, schema, *, emit=None):
+    async def complete(
+        self, provider, model, messages, max_tokens, tools, schema, *, emit=None, web_search_limit=0
+    ):
         if provider not in self.clients:
             self.clients[provider] = AsyncOpenAI(
                 api_key=provider.api_key,
@@ -160,7 +187,9 @@ class OpenAIClient:
             )
         client = self.clients[provider]
         if provider.name == "openai":
-            return await cloud(client, model, messages, max_tokens, tools, schema, emit)
+            return await cloud(client, model, messages, max_tokens, tools, schema, emit, web_search_limit)
+        if web_search_limit:
+            raise ValueError("Native search requires OpenAI")
 
         options = dict(model=model, max_tokens=max_tokens, temperature=provider.temperature)
         if tools:

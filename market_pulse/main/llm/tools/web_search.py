@@ -4,6 +4,7 @@ import asyncio
 import json
 import os
 import re
+from contextlib import AsyncExitStack
 from time import monotonic
 from urllib.parse import urlsplit
 
@@ -16,10 +17,23 @@ from main.llm.runtime.generation import log
 from main.llm.schemas import ApiModel, NewsArticle
 
 SEARCH_TOOL_NAME = "searxng_web_search"
+NEWS_ENGINES = {
+    "bing news": "Bing News",
+    "duckduckgo news": "DuckDuckGo News",
+    "google news": "Google News",
+    "brave.news": "Brave News",
+    "wikinews": "Wikinews",
+    "startpage news": "Startpage News",
+    "reuters": "Reuters",
+}
 
 
 class SearchUnavailable(RuntimeError):
     pass
+
+
+class SearchDegraded(SearchUnavailable):
+    """The MCP adapter reported no results and one or more failed engines."""
 
 
 class WebQuery(ApiModel):
@@ -47,6 +61,14 @@ def _parse_text(text: str) -> list:
 
 def articles_from_result(response, limit: int) -> list[NewsArticle]:
     if response.isError:
+        # The adapter reports partial engine failures as a tool error on empty searches.
+        # Do not forward the message, which includes the user's query.
+        if any(
+            block.type == "text"
+            and re.match(r"^\s*(?:🔍\s*)?Search Degraded:\s*No results\b", block.text, re.I)
+            for block in response.content
+        ):
+            raise SearchDegraded("No results with failed search engines")
         raise SearchUnavailable("MCP search returned an error")
     data = response.structuredContent
     if data and "results" in data:
@@ -73,8 +95,13 @@ def articles_from_result(response, limit: int) -> list[NewsArticle]:
         # in metadata while leaving publishedDate null.
         metadata = row.get("metadata")
         age, _, source = metadata.partition(" | ") if isinstance(metadata, str) else ("", "", "")
+        engines = row.get("engines")
+        names = [row.get("engine"), *(engines if isinstance(engines, list) else [])]
         articles.append(
             NewsArticle(
+                engines=list(dict.fromkeys(
+                    NEWS_ENGINES[name] for name in names if isinstance(name, str) and name in NEWS_ENGINES
+                )),
                 title=title,
                 link=link,
                 summary=str(row.get("content") or row.get("description") or "")[:800],
@@ -110,10 +137,15 @@ class SearxngMcpSearch:
                 self._properties = tool.inputSchema["properties"]
         args = {"query": query, "response_format": "json", "num_results": limit}
         if news:
-            args.update(categories="news", time_range=news_range)
+            args["categories"] = "news"
+            # Omit the field altogether for engines without time-range support.
+            if news_range:
+                args["time_range"] = news_range
         return {k: v for k, v in args.items() if k in self._properties}
 
-    async def search(self, query: str, *, news=False, limit=10, news_range="day") -> list[NewsArticle]:
+    async def search(
+        self, query: str, *, news=False, limit=10, news_range: str | None = "day"
+    ) -> list[NewsArticle]:
         if not self.token:
             raise SearchUnavailable("SEARXNG_MCP_AUTH_TOKEN is not configured")
         started = monotonic()
@@ -125,13 +157,22 @@ class SearxngMcpSearch:
                 httpx.AsyncClient(
                     headers={"Authorization": f"Bearer {self.token}"}, timeout=20
                 ) as client,
+                AsyncExitStack() as streams,
                 streamable_http_client(self.url, http_client=client) as (read, write, _),
             ):
-                async with ClientSession(read, write) as session:
+                # ClientSession closes both endpoints before the transport sends DELETE.
+                # Keep the originals alive until the SDK stops its background SSE tasks
+                # so a late notification cannot write into a closed receive channel.
+                streams.enter_context(read)
+                streams.enter_context(write)
+                async with ClientSession(read.clone(), write.clone()) as session:
                     await session.initialize()
                     args = await self._arguments(session, query, news, limit, news_range)
                     response = await session.call_tool(SEARCH_TOOL_NAME, args)
             return articles_from_result(response, limit)
+        except SearchDegraded:
+            # A degraded search does not invalidate the discovered input schema.
+            raise
         except Exception as exc:
             self._properties = None
             raise SearchUnavailable("MCP search unavailable") from exc

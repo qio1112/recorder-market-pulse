@@ -5,9 +5,11 @@ from fastapi import APIRouter, Depends, HTTPException
 from main.api.llm_api import get_workflow_service
 from main.llm.providers import NoLlmProviderAvailable
 from main.llm.registry import Registry
+from main.llm.runtime.usage import NewsBudgetExceeded
 from main.llm.schemas import StockNewsRequest, StockNewsResponse
 from main.llm.security import AuthContext, require_llm_auth
 from main.llm.services.stock_news.service import tracked_symbols
+from main.llm.tools.web_search import SearchUnavailable
 from main.utils.logger_utils import setup_logging
 
 router = APIRouter(prefix="/news", tags=["news"])
@@ -40,6 +42,12 @@ async def stock_news_summary(
             len(result.summaries),
         )
         return result
+    except NewsBudgetExceeded as exc:
+        logger.warning("Insufficient monthly OpenAI news budget")
+        raise HTTPException(status_code=402, detail="Insufficient monthly OpenAI news budget") from exc
+    except SearchUnavailable as exc:
+        logger.warning("Stock-news search failed: error_type=%s", type(exc).__name__)
+        raise HTTPException(status_code=503, detail="News search unavailable") from exc
     except NoLlmProviderAvailable as exc:
         raise HTTPException(status_code=503, detail="No LLM connection") from exc
     except Exception as exc:  # pragma: no cover - surface runtime errors to clients

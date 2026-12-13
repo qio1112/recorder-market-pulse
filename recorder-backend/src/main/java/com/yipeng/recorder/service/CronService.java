@@ -21,6 +21,7 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.scheduling.annotation.Async;
 import org.springframework.stereotype.Service;
+import org.springframework.web.client.RestClientResponseException;
 
 import java.time.Duration;
 import java.time.format.DateTimeFormatter;
@@ -275,6 +276,7 @@ public class CronService {
         Map<Future<StockNewsSummaryResponse>, List<String>> pending = new LinkedHashMap<>();
         List<Record> saved = new ArrayList<>();
         List<String> failed = new ArrayList<>();
+        Map<String, String> failureReasons = new LinkedHashMap<>();
         try {
             for (List<String> group : plan.remainingGroups()) {
                 pending.put(results.submit(() -> marketPulseApiService.getStockNewsSummary(group, plan.date(), plan.routing())), group);
@@ -296,6 +298,14 @@ public class CronService {
                 } catch (ExecutionException | RuntimeException e) {
                     logger.error("Market news group {} failed", key, e);
                     failed.add(key);
+                    if (e.getCause() instanceof RestClientResponseException http) {
+                        // Only expose known failure categories in admin execution details.
+                        switch (http.getStatusCode().value()) {
+                            case 402 -> failureReasons.put(key, "Insufficient monthly OpenAI news budget");
+                            case 503 -> failureReasons.put(key, "News search or model unavailable");
+                            default -> failureReasons.put(key, "Market Pulse HTTP " + http.getStatusCode().value());
+                        }
+                    }
                 }
             }
         } catch (InterruptedException e) {
@@ -305,9 +315,11 @@ public class CronService {
             pool.shutdownNow();
         }
         if (!failed.isEmpty() || !pending.isEmpty()) {
-            throw plan.failure("Market news saved %d of %d groups, %d failed, %d unfinished"
+            var failure = plan.failure("Market news saved %d of %d groups, %d failed, %d unfinished"
                     .formatted(plan.completed().size(), plan.groups().size(), failed.size(), pending.size()),
                     failed, new ArrayList<>(pending.values()));
+            if (!failureReasons.isEmpty()) failure.getDetails().put("failureReasons", failureReasons);
+            throw failure;
         }
         return saved;
     }
@@ -337,6 +349,13 @@ public class CronService {
         return item == null || item.getSymbol() == null ? "" : item.getSymbol().trim().toUpperCase(Locale.ROOT);
     }
 
+    private String searchLabels(List<String> labels) {
+        if (labels == null) return "";
+        return labels.stream().filter(Objects::nonNull)
+                .filter(label -> label.matches("[A-Za-z0-9 (),.-]{1,140}"))
+                .distinct().collect(Collectors.joining(" + "));
+    }
+
     private String buildMarketNewsSummaryContent(String generatedAt, List<StockNewsSymbolSummaryResponse> summaries) {
         if (summaries == null || summaries.isEmpty()) {
             return "No market news summaries were returned.";
@@ -346,7 +365,7 @@ public class CronService {
             sb.append("Generated at: ").append(generatedAt).append("\n\n");
         }
         for (StockNewsSymbolSummaryResponse item : summaries) {
-            sb.append(normalizeSymbol(item)).append("\n");
+            sb.append("**").append(normalizeSymbol(item)).append("**\n");
             List<StockNewsArticleResponse> articles = item.getArticles() == null ? List.of()
                     : item.getArticles().stream().filter(Objects::nonNull).toList();
             boolean perStory = articles.stream().anyMatch(article -> StringUtils.isNotBlank(article.getNewsSummary()));
@@ -366,6 +385,10 @@ public class CronService {
                     sb.append(article.getNewsSummary().strip().replaceAll("\\s+", " "));
                 }
                 sb.append('\n').append(link);
+                String sources = searchLabels(article.getSearchSources());
+                if (!sources.isBlank()) {
+                    sb.append("\n*Via ").append(sources).append("*");
+                }
             }
             sb.append("\n\n");
         }

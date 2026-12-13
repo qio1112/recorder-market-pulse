@@ -4,7 +4,7 @@ import asyncio
 
 import httpx
 
-from main.llm.schemas import ModelRoute
+from main.llm.schemas import ModelRoute, NewsRoute
 
 
 class UnknownModel(ValueError):
@@ -18,9 +18,13 @@ def choose(providers, route: ModelRoute | None):
     route = route or ModelRoute()
     keys = [route.primary]
     if route.fallback == "auto":
-        keys.extend(
-            ["gpt-6-luna", "localBackup"] if route.primary == "local" else ["local", "localBackup"]
-        )
+        if isinstance(route, NewsRoute):
+            # Paid summaries require an explicit cloud model selection.
+            keys.extend(["local", "localBackup"])
+        else:
+            keys.extend(
+                ["gpt-6-luna", "localBackup"] if route.primary == "local" else ["local", "localBackup"]
+            )
     elif route.fallback != "none":
         keys.append(route.fallback)
     try:

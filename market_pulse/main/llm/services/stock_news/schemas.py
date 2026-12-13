@@ -1,3 +1,5 @@
+from typing import Literal
+
 from main.llm.schemas import ApiModel
 from main.llm.schemas import StockNewsRequest as Request
 from main.llm.schemas import StockNewsResponse as Output
@@ -12,4 +14,17 @@ class EvidenceSummary(ApiModel):
     stories: list[Story]
 
 
-__all__ = ["Request", "Output", "EvidenceSummary"]
+class WebStory(ApiModel):
+    title: str
+    publisher: str
+    link: str
+    publish_time: str
+    summary: str
+
+
+class WebReport(ApiModel):
+    status: Literal["ok", "no_news", "unavailable"]
+    stories: list[WebStory]
+
+
+__all__ = ["Request", "Output", "EvidenceSummary", "WebReport"]

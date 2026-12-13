@@ -84,9 +84,9 @@ There is no prompt, parser, or backup label implementation in Java.
 1. The DB-backed `MARKET_NEWS_SUMMARY_RECORD` handler starts in Spring Boot.
 2. Spring uses the manual execution's checked symbols when available. Otherwise it fetches `GET /news/symbols` using a system `llm` token. It sorts the symbols and assigns them to groups of three. The final group can be smaller.
 3. A bounded worker pool sends one authenticated `POST /news/stock-summary` per group with `symbols` and a fixed `reporting_date`. Each request receives a fresh token.
-4. Market Pulse verifies the company or ETF exposure, searches via SearXNG MCP and filters articles by the reporting day. It skips generation when no relevant dated results remain.
-5. For each symbol with evidence, one structured model response supplies a paragraph and article ID per distinct story. Python validates IDs and pairs each paragraph with its original URL. A verified empty result gets a dated notice.
-6. As each group finishes, Spring checks the exact symbol set and saves a public record with date, market and symbol labels. Each story is followed by its URL on a separate line. Spring starts the Qdrant upsert for that record immediately.
+4. Market Pulse resolves the company or ETF exposure and applies the saved route and [monthly budget](scheduling-and-admin.md#llm-model-settings-and-cost). SearXNG searches the short subject with a week window, then adds an unrestricted query if results are sparse. In combined mode OpenAI also searches each verified symbol for additional stories.
+5. Python checks the reporting day, relevance, OpenAI citations and SearXNG article IDs. It merges overlapping results and reports unavailable searches separately from a verified empty result. One successful provider is enough to continue.
+6. As each group finishes, Spring checks the exact symbol set and saves a public record with date, market and symbol labels. The record highlights each symbol in bold. Each story has a standalone URL followed by its search source when available. Spring starts the Qdrant upsert immediately.
 7. Record detail renders standalone HTTP(S) URLs as links. The stored content remains plain text.
 8. If a group fails, other groups can still finish. The automatic job retry uses the original group assignments and skips saved record IDs.
 

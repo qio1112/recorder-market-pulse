@@ -16,6 +16,7 @@ from main.llm import qdrant_embeddings as qe
 from main.llm.registry import build_registry
 from main.llm.runtime.contracts import Turn
 from main.llm.schemas import NewsArticle
+from main.llm.tools.web_search import SearchDegraded, SearchUnavailable
 
 KEY = b"test-fixture-signing-key-32-bytes"
 CHAT = {"messages": [{"role": "user", "content": "Hi"}]}
@@ -88,6 +89,16 @@ def client(runtime, monkeypatch):
         db.close()
 
 
+def post_searxng(client, runtime):
+    original = runtime.providers
+    runtime.providers = [p.model_copy(update={"key": p.name}) for p in original]
+    route = {"primary": "primary", "fallback": "secondary", "searchProvider": "searxng"}
+    try:
+        return client.post("/news/stock-summary", json={"routing": route}, headers=headers())
+    finally:
+        runtime.providers = original
+
+
 def test_all_routes_and_aliases(client, runtime):
     runtime.client.script.extend(
         [
@@ -112,7 +123,7 @@ def test_all_routes_and_aliases(client, runtime):
     assert client.post("/llm/chat-record", json=CHAT, headers=headers()).json()["source"] == "llm_chat"
     assert client.get("/news/symbols").status_code == 401
     assert client.get("/news/symbols", headers=headers()).json() == ["AAPL"]
-    news = client.post("/news/stock-summary", json={}, headers=headers()).json()
+    news = post_searxng(client, runtime).json()
     assert set(news) == {"generated_at", "summaries", "provider", "model"}
     summary = news["summaries"][0]
     assert summary["symbol"] == "AAPL" and summary["article_count"] == 1
@@ -120,6 +131,7 @@ def test_all_routes_and_aliases(client, runtime):
     assert summary["articles"][0]["news_summary"] == "New Apple products."
     assert set(summary["articles"][0]) == {
         "news_summary",
+        "search_sources",
         "title",
         "link",
         "summary",
@@ -129,6 +141,67 @@ def test_all_routes_and_aliases(client, runtime):
     health = client.get("/llm/health", headers=headers()).json()
     assert health["selected_provider"] == "primary" and len(health["providers"]) == 2
     assert client.get("/health").json() == {"status": "ok"}
+
+
+@pytest.mark.parametrize("failed_window", ["week", None])
+def test_news_preserves_verified_articles_when_one_search_degrades(client, runtime, failed_window):
+    calls = []
+
+    async def search(query, *, news, news_range, limit):
+        calls.append(news_range)
+        if news_range == failed_window:
+            raise SearchDegraded("No results with failed engines")
+        return [
+            NewsArticle(
+                title="Apple opens a store", link="https://example.test/new", publish_time="just now"
+            ),
+            NewsArticle(
+                title="Apple publishes results",
+                link="https://example.test/old",
+                publish_time="2 days ago",
+            ),
+        ]
+
+    client.app.state.llm.services["stock_news"].web.search = search
+    runtime.client.script.append(Turn('{"stories":[{"article_id":1,"summary":"Apple opens a store."}]}'))
+    response = post_searxng(client, runtime)
+    assert response.status_code == 200
+    assert calls == ["week", None]
+    assert response.json()["summaries"][0]["articles"][0]["link"] == "https://example.test/new"
+    assert "Apple publishes results" not in runtime.client.calls[0]["messages"][1]["content"]
+
+
+@pytest.mark.parametrize(
+    "failure,windows",
+    [(SearchDegraded, ["week", None]), (SearchUnavailable, ["week"])],
+)
+def test_news_search_outage_is_retryable_not_no_news(client, runtime, failure, windows):
+    calls = []
+
+    async def search(query, *, news, news_range, limit):
+        calls.append(news_range)
+        raise failure("sensitive upstream error")
+
+    client.app.state.llm.services["stock_news"].web.search = search
+    response = post_searxng(client, runtime)
+    assert response.status_code == 503
+    assert response.json() == {"detail": "News search unavailable"}
+    assert calls == windows
+    assert not runtime.client.calls
+
+
+@pytest.mark.parametrize("failed_window", ["week", None])
+def test_one_successful_empty_search_and_one_degraded_is_no_news(client, runtime, failed_window):
+    async def search(query, *, news, news_range, limit):
+        if news_range == failed_window:
+            raise SearchDegraded("No results with failed engines")
+        return []
+
+    client.app.state.llm.services["stock_news"].web.search = search
+    response = post_searxng(client, runtime)
+    assert response.status_code == 200
+    assert response.json()["summaries"][0]["article_count"] == 0
+    assert not runtime.client.calls
 
 
 def test_errors_and_scope_boundaries(client, runtime):
@@ -287,3 +360,346 @@ def test_metadata_routes_do_not_load_encoder(client, monkeypatch):
     assert client.post("/qdrant/record-ids", json={}, headers=auth).json()["record_ids"] == []
     assert client.post("/qdrant/delete", json=body, headers=auth).is_success
     assert client.app.state.qdrant._model is None
+
+
+@pytest.fixture
+def combined_news(client, runtime, tmp_path, monkeypatch):
+    import json
+
+    from openai import AsyncOpenAI
+
+    from main.llm.providers import load_provider_configs
+    from main.llm.runtime.client import OpenAIClient
+    from main.llm.runtime.usage import UsageStore
+
+    monkeypatch.setenv("OPENAI_API_KEY", "fixture")
+    monkeypatch.setenv("LLM_MODEL", "fixture-local")
+    runtime.providers = load_provider_configs()
+    runtime.client = OpenAIClient()
+    runtime.usage = UsageStore(tmp_path / "news.db")
+    requests = []
+    replies = []
+
+    async def empty_search(*args, **kwargs):
+        return []
+
+    client.app.state.llm.services["stock_news"].web.search = empty_search
+
+    def handle(request):
+        requests.append(json.loads(request.content))
+        return httpx.Response(200, json=replies.pop(0))
+
+    for provider in runtime.providers:
+        if provider.name == "openai":
+            runtime.client.clients[provider] = AsyncOpenAI(
+                api_key="fixture", http_client=httpx.AsyncClient(transport=httpx.MockTransport(handle))
+            )
+
+    def reply(*, status="ok", stories=(), sources=(), calls=1, failed=False):
+        search = dict(
+            type="web_search_call", status="failed" if failed else "completed",
+            action=dict(type="search", sources=[dict(type="url", url=link) for link in sources]),
+        )
+        replies.append(dict(
+            status="completed",
+            usage=dict(input_tokens=6000, output_tokens=500, total_tokens=6500,
+                       input_tokens_details=dict(cached_tokens=0), output_tokens_details=dict(reasoning_tokens=0)),
+            output=[*[dict(search, id=str(n)) for n in range(calls)], dict(
+                type="message", role="assistant", content=[dict(
+                    type="output_text", text=json.dumps(dict(status=status, stories=stories)), annotations=[]
+                )]
+            )],
+        ))
+
+    def post(*, routing=None, followup=None, **options):
+        replies.clear()
+        reply(**options)
+        if followup is not None:
+            reply(**followup)
+        body = {"reporting_date": "2026-01-02", "routing": {"searchProvider": "combined", **(routing or {})}}
+        return client.post("/news/stock-summary", json=body, headers=headers())
+
+    return post, requests
+
+
+def test_luna_news_checks_tool_sources_date_and_cost(client, combined_news, caplog):
+    caplog.set_level("INFO", logger="uvicorn.error")
+    post, requests = combined_news
+    url = "https://example.test/apple"
+    story = dict(title="Apple opens a new factory", summary="Apple opened a new factory in Texas.",
+                 publisher="Example", link=url, publish_time="2026-01-02")
+    response = post(followup={"status": "no_news"}, sources=[url, url + "/old"], stories=[
+        story, story,
+        dict(story, title="Apple previous earnings", link=url + "/old", publish_time="2026-01-01"),
+        dict(story, title="Apple unrelated announcement", link="https://other.test/made-up"),
+    ])
+    assert response.status_code == 200
+    assert len(requests) == 2
+    body = requests[0]
+    assert all(request["max_tool_calls"] == 1 for request in requests)
+    assert body["model"] == "gpt-6-luna" and body["reasoning"] == {"effort": "low"}
+    assert "rejected=" in caplog.text and "uncited" in caplog.text and "outside_date" in caplog.text
+    assert url not in caplog.text
+    assert body["tool_choice"] == "required" and body["tools"][0]["type"] == "web_search"
+    assert body["include"] == ["web_search_call.action.sources"]
+    assert "Apple Inc." in body["input"][1]["content"]
+    assert body["text"]["format"]["strict"] and not body["store"]
+    assert response.json()["summaries"][0]["articles"] == [dict(story, news_summary=story["summary"], search_sources=["OpenAI Web Search"])]
+    row = client.get("/llm/usage", headers=headers()).json()["rows"][0]
+    assert row["searches"] == 2 and row["search_cost"] == .02 and row["reserved"] == 0
+    assert row["token_cost"] == pytest.approx(.0017)
+    assert row["cost"] == pytest.approx(.0217)
+
+
+@pytest.mark.parametrize("options", [
+    {"status": "unavailable"}, {"status": "no_news", "failed": True},
+    {"status": "no_news", "calls": 0}, {"status": "no_news", "calls": 3},
+])
+def test_failed_supplement_is_visibly_partial(combined_news, options):
+    post, requests = combined_news
+    response = post(**options)
+    assert response.status_code == 200 and len(requests) == 1
+    summary = response.json()["summaries"][0]
+    assert summary["unavailable_searches"] == ["OpenAI Web Search"]
+    assert summary["searched_with"] == ["SearXNG"]
+
+
+def test_native_search_sol_empty_and_budget(client, combined_news):
+    post, requests = combined_news
+    route = dict(supplementalModel="gpt-6.2-sol", monthlyBudgetUsd=1)
+    response = post(routing=route, status="no_news", followup={"status": "no_news"})
+    assert response.status_code == 200 and response.json()["summaries"][0]["article_count"] == 0
+    assert requests[0]["model"] == "gpt-6.2-sol"
+    assert client.get("/llm/usage", headers=headers()).json()["rows"][0]["cost"] == pytest.approx(.054)
+    blocked = post(routing=dict(route, monthlyBudgetUsd=0))
+    assert blocked.json()["summaries"][0]["unavailable_searches"] == ["OpenAI Web Search (budget limit)"]
+    assert post(routing=dict(route, supplementalModel="local")).status_code == 422
+    assert post(routing=dict(route, searchProvider="openai")).status_code == 422
+    assert len(requests) == 2
+
+
+def test_sibling_budget_failure_settles_inflight_usage(client, runtime, combined_news):
+    # One Luna search can reserve its full allowance. The second cannot start.
+    calls = []
+
+    async def complete(*args, **kwargs):
+        calls.append(kwargs["web_search_limit"])
+        await asyncio.sleep(.05)
+        return Turn('{"status":"no_news","stories":[]}', inputs=1000, outputs=100, searches=1)
+
+    runtime.client.complete = complete
+    async def offline(*args, **kwargs):
+        raise SearchUnavailable("offline")
+    client.app.state.llm.services["stock_news"].web.search = offline
+    response = client.post("/news/stock-summary", json={
+        "symbols": ["AAPL", "MSFT"], "routing": {"searchProvider": "combined", "monthlyBudgetUsd": .03}
+    }, headers=headers())
+    assert response.status_code == 402 and calls == [1]
+    row = client.get("/llm/usage", headers=headers()).json()["rows"][0]
+    assert row["reserved"] == 0 and row["search_cost"] == .01
+
+
+def test_news_budget_also_covers_searxng_cloud_summaries(client, combined_news):
+    _, requests = combined_news
+    client.app.state.llm.services["stock_news"].web.search = Market().search
+    route = dict(primary="gpt-6-luna", fallback="none", searchProvider="searxng", monthlyBudgetUsd=0)
+    response = client.post("/news/stock-summary", json={"routing": route}, headers=headers())
+    assert response.status_code == 402 and requests == []
+
+
+def web_story(link, title="Apple opens a new factory"):
+    return dict(
+        title=title, summary=title + " in Texas.", publisher="Example",
+        link=link, publish_time="2026-01-02",
+    )
+
+
+@pytest.fixture
+def news_with_local_story(client, runtime, combined_news, monkeypatch):
+    async def search(*args, **kwargs):
+        return [NewsArticle(**web_story("https://news.test/local"), engines=["Bing News"])]
+
+    complete = runtime.client.complete
+
+    async def generate(provider, *args, **kwargs):
+        if provider.name == "openai":
+            return await complete(provider, *args, **kwargs)
+        return Turn('{"stories":[{"article_id":1,"summary":"Apple opened a factory."}]}',
+                    inputs=100, outputs=10)
+
+    client.app.state.llm.services["stock_news"].web.search = search
+    monkeypatch.setattr(runtime.client, "complete", generate)
+    return combined_news
+
+
+def test_combined_search_merges_sources_and_credits_both(news_with_local_story):
+    import json
+
+    post, requests = news_with_local_story
+    duplicate = "https://news.test/local?utm_source=openai"
+    extra = "https://news.test/extra"
+    response = post(
+        sources=[duplicate, extra],
+        stories=[web_story(duplicate), web_story(extra, "Apple announces quarterly earnings")],
+    )
+    assert response.status_code == 200
+    assert len(requests) == 1 and requests[0]["model"] == "gpt-6-luna"
+    assert json.loads(requests[0]["input"][1]["content"])["previous_headlines"] == [
+        "Apple opens a new factory"
+    ]
+    summary = response.json()["summaries"][0]
+    assert summary["searched_with"] == ["SearXNG", "OpenAI Web Search"]
+    assert not summary["unavailable_searches"]
+    first, second = summary["articles"]
+    assert first["link"] == "https://news.test/local"
+    assert first["search_sources"] == ["SearXNG (Bing News)", "OpenAI Web Search"]
+    assert second["link"] == extra and second["search_sources"] == ["OpenAI Web Search"]
+
+
+def test_duplicate_supplement_still_allows_a_broader_pass(news_with_local_story):
+    post, requests = news_with_local_story
+    local, extra = "https://news.test/local", "https://news.test/extra"
+    response = post(
+        sources=[local], stories=[web_story(local)],
+        followup=dict(sources=[extra], stories=[web_story(extra, "Apple announces quarterly earnings")]),
+    )
+    assert response.status_code == 200 and len(requests) == 2
+    assert [a["link"] for a in response.json()["summaries"][0]["articles"]] == [local, extra]
+
+
+@pytest.mark.parametrize("routing", [
+    {"searchProvider": "openai", "primary": "gpt-6-luna"},
+    {"searchProvider": "searxng", "supplementalModel": "gpt-6-luna"},
+    {"searchProvider": "combined", "supplementalModel": "local"},
+])
+def test_unsupported_search_modes_are_rejected(combined_news, routing):
+    post, requests = combined_news
+    assert post(routing=routing).status_code == 422
+    assert not requests
+
+
+def test_local_news_survives_paid_search_failure_and_can_run_without_it(news_with_local_story):
+    post, requests = news_with_local_story
+    for route, unavailable in [
+        ({"searchProvider": "searxng"}, []),
+        ({"monthlyBudgetUsd": 0}, ["OpenAI Web Search (budget limit)"]),
+        ({}, ["OpenAI Web Search"]),
+    ]:
+        response = post(routing=route, status="unavailable")
+        assert response.status_code == 200
+        summary = response.json()["summaries"][0]
+        assert summary["articles"][0]["news_summary"] == "Apple opened a factory."
+        assert summary["searched_with"] == ["SearXNG"]
+        assert summary["unavailable_searches"] == unavailable
+    assert len(requests) == 1
+
+
+def test_supplement_survives_searxng_failure(client, combined_news):
+    async def offline(*args, **kwargs):
+        raise SearchUnavailable("offline")
+
+    client.app.state.llm.services["stock_news"].web.search = offline
+    post, _ = combined_news
+    url = "https://news.test/extra"
+    response = post(sources=[url], stories=[web_story(url)], followup={"status": "no_news"})
+    assert response.status_code == 200
+    summary = response.json()["summaries"][0]
+    assert summary["articles"][0]["search_sources"] == ["OpenAI Web Search"]
+    assert summary["searched_with"] == ["OpenAI Web Search"]
+    assert summary["unavailable_searches"] == ["SearXNG"]
+
+
+def test_luna_empty_search_broadens_and_returns_original_citation(combined_news):
+    import json
+
+    post, requests = combined_news
+    original = "https://news.test/article?id=77&utm_source=openai"
+    story = web_story("https://NEWS.test:443/article/?id=77#ref")
+    result = post(
+        status="no_news",
+        followup=dict(sources=[original], stories=[story, web_story("https://news.test/article?id=78")]),
+    )
+    assert result.status_code == 200
+    assert len(requests) == 2
+    first, second = [json.loads(body["input"][1]["content"]) for body in requests]
+    assert first["query"] == "Apple Inc. business news" and second["query"] == "Apple"
+    assert first["reporting_date"] == second["reporting_date"] == "2026-01-02"
+    assert second["pass"] == "broader"
+    assert [a["link"] for a in result.json()["summaries"][0]["articles"]] == [original]
+
+
+def test_luna_stops_after_two_verified_events(combined_news):
+    post, requests = combined_news
+    urls = ["https://news.test/a", "https://news.test/b"]
+    result = post(
+        sources=urls,
+        stories=[web_story(urls[0]), web_story(urls[1], "Apple announced quarterly earnings")],
+    )
+    assert result.status_code == 200 and len(requests) == 1
+    assert result.json()["summaries"][0]["article_count"] == 2
+
+
+def test_luna_combines_distinct_events_and_only_trusts_current_sources(combined_news):
+    import json
+
+    post, requests = combined_news
+    a, b, c = ("https://news.test/" + name for name in "abc")
+    result = post(
+        sources=[a, c],
+        stories=[web_story(a)],
+        followup=dict(sources=[a, b], stories=[
+            web_story(a), web_story(b, "Apple launches a new device"),
+            web_story(c, "Apple expands its sales team"),
+        ]),
+    )
+    assert result.status_code == 200 and len(requests) == 2
+    assert json.loads(requests[1]["input"][1]["content"])["previous_headlines"] == [web_story(a)["title"]]
+    assert [a["link"] for a in result.json()["summaries"][0]["articles"]] == [a, b]
+
+
+@pytest.mark.parametrize("bad_link", [
+    "https://fabricated.test/a", "https://news.test/b", "https://news.test/a?id=2",
+    "https://news.test:9443/a", "https://name@news.test/a", "javascript:alert(1)",
+])
+def test_unverified_stories_never_pass_as_a_successful_empty_search(client, combined_news, bad_link):
+    post, requests = combined_news
+
+    async def offline(*args, **kwargs):
+        raise SearchUnavailable("offline")
+
+    client.app.state.llm.services["stock_news"].web.search = offline
+    result = post(
+        stories=[web_story(bad_link)], sources=["https://news.test/a"],
+        followup={"status": "no_news"},
+    )
+    assert result.status_code == 503 and len(requests) == 2
+
+
+@pytest.mark.parametrize("budget", [.03, 1])
+def test_luna_preserves_verified_story_when_broader_pass_fails_or_is_over_budget(combined_news, budget):
+    post, requests = combined_news
+    url = "https://news.test/apple"
+    result = post(
+        routing={"monthlyBudgetUsd": budget}, sources=[url], stories=[web_story(url)],
+        followup={"status": "unavailable"},
+    )
+    assert result.status_code == 200
+    assert len(requests) == (1 if budget == .03 else 2)
+    assert result.json()["summaries"][0]["articles"][0]["link"] == url
+
+
+def test_searxng_local_auto_never_calls_cloud_when_local_unavailable(client, runtime, monkeypatch):
+    from main.llm.providers import load_provider_configs
+
+    monkeypatch.setenv("OPENAI_API_KEY", "fixture")
+    monkeypatch.setenv("LLM_MODEL", "first-local")
+    monkeypatch.setenv("LLM_FALLBACK_MODEL", "other-local")
+    runtime.providers = load_provider_configs()
+    runtime.client.script.extend([httpx.ConnectError("down"), httpx.ConnectError("down")])
+    result = client.post(
+        "/news/stock-summary",
+        json={"routing": {"searchProvider": "searxng", "fallback": "auto"}},
+        headers=headers(),
+    )
+    assert result.status_code == 503
+    assert [request["model"] for request in runtime.client.calls] == ["first-local", "other-local"]

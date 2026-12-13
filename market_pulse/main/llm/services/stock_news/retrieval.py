@@ -1,13 +1,16 @@
 import re
+from collections import Counter
 from datetime import date, datetime, timedelta, timezone
 from difflib import SequenceMatcher
 from email.utils import parsedate_to_datetime
-from urllib.parse import parse_qsl, urlencode, urlsplit
+from itertools import zip_longest
+from urllib.parse import urlsplit
 
 from main.data_source.instrument_profile import Profile
-from main.llm.schemas import NewsArticle
+from main.llm.schemas import NewsArticle, SummarizedArticle
 
 from .config import NewsSettings
+from .schemas import WebReport
 
 
 def query_for(profile: Profile) -> str:
@@ -92,7 +95,7 @@ def relevant(profile: Profile, text: str) -> bool:
 
 BACKGROUND = re.compile(
     r"\b(?:company (?:overview|profile|history)|fund (?:overview|profile)|stock quote|"
-    r"what (?:is|does) .{1,60}(?:\bdo\b|\?)|(?:is|remains) (?:a|an|the) (?:[\w-]+ ){0,6}"
+    r"what (?:is|does) .{1,60}(?:\bdo\b|\?\s*$)|(?:is|remains) (?:a|an|the) (?:[\w-]+ ){0,6}"
     r"(?:company|corporation|manufacturer|provider|leader|fund|ETF|index|retailer|developer|"
     r"conglomerate|enterprise|giant|business|platform|firms?|producer|supplier)\b|"
     r"(?:is|remains) (?:one of|among) the (?:world|largest|leading)|"
@@ -118,6 +121,96 @@ def prior_session_recap(text: str, day: date) -> bool:
     return bool(match and match[1].lower() != day.strftime("%A").lower())
 
 
+def article_key(link: str):
+    """Compare article URLs without rewriting the original source saved in a record."""
+    if not re.fullmatch(r'https?://[^\s/?#][^\s<>"\\]*', link, re.I):
+        return None
+    try:
+        url = urlsplit(link)
+        if not url.hostname or url.username is not None:
+            return None
+        port = url.port
+    except ValueError:
+        return None
+    if port == (443 if url.scheme == "https" else 80):
+        port = None
+    # Ignore known tracking parameters and fragments only. Retain distinguishing
+    # query values, encoded characters and repeated keys in their original order.
+    query = tuple(
+        part for part in url.query.split("&")
+        if part and not re.match(r"^(?:utm_[^=]*|fbclid|gclid)(?:=|$)", part, re.I)
+    )
+    path = url.path.removesuffix("/")
+    return url.scheme, url.hostname, port, path, query
+
+
+def clean_summary(text: str) -> str:
+    text = " ".join(text.split())
+    return re.sub(r"(?<=[.!?])(?:\s*[\[(]\d+(?:,\s*\d+)*[\])](?=\s|$)|\s+\d+$)", "", text.strip())
+
+
+def merge_stories(
+    primary: list[SummarizedArticle], supplemental: list[SummarizedArticle],
+    limit: int, settings: NewsSettings,
+) -> list[SummarizedArticle]:
+    """Share the limit between providers and credit both for a matching source."""
+    by_url = {}
+    titles, paragraphs = [], set()
+    for pair in zip_longest(primary, supplemental):
+        for article in pair:
+            if article is None:
+                continue
+            key = article_key(article.link)
+            if key in by_url:
+                saved = by_url[key]
+                saved.search_sources = list(dict.fromkeys(saved.search_sources + article.search_sources))
+                continue
+            title = _words(article.title)
+            paragraph = _words(article.news_summary)
+            if len(by_url) >= limit or paragraph in paragraphs or any(
+                SequenceMatcher(None, title, old).ratio() >= settings.headline_similarity
+                for old in titles
+            ):
+                continue
+            by_url[key] = article.model_copy()
+            titles.append(title)
+            paragraphs.add(paragraph)
+    return list(by_url.values())
+
+
+def cited_articles(report: WebReport, sources: set[str], day: date, rejected: Counter):
+    """Match only against this search's citations. Always save the actual tool URL."""
+    links = {}
+    for link in sorted(sources):
+        key = article_key(link)
+        if key is not None:
+            links.setdefault(key, link)
+
+    candidates = []
+    for story in report.stories:
+        link = links.get(article_key(story.link))
+        if not link:
+            rejected["uncited"] += 1
+            continue
+        summary = clean_summary(story.summary)
+        if not story.title.strip() or not summary or "://" in summary:
+            rejected["invalid_story"] += 1
+            continue
+        if BACKGROUND.search(summary) or prior_session_recap(summary, day):
+            rejected["background_or_recap"] += 1
+            continue
+        if not re.fullmatch(
+            r"\d{4}-\d{2}-\d{2}(?:T.+(?:Z|[+-]\d{2}:?\d{2}))?", story.publish_time
+        ):
+            rejected["invalid_date"] += 1
+            continue
+        candidates.append(NewsArticle(
+            title=story.title, publisher=story.publisher, publish_time=story.publish_time,
+            link=story.link if story.link in sources else link, summary=summary,
+        ))
+    return candidates
+
+
 def select_articles(
     profile: Profile,
     results: list[NewsArticle],
@@ -125,44 +218,42 @@ def select_articles(
     limit: int,
     settings: NewsSettings,
     reporting_date: date | None = None,
+    *,
+    rejected: Counter | None = None,
 ) -> list[NewsArticle]:
+    if rejected is None:
+        rejected = Counter()
     urls, headlines, articles = set(), [], []
     dated = []
     for article in results:
         published = _date(article.publish_time, now)
-        if (
-            published is None
-            or published > now
-            or published.astimezone(now.tzinfo).date() != (reporting_date or now.date())
-        ):
+        if published is None:
+            rejected["undated"] += 1
+            continue
+        if published > now or published.astimezone(now.tzinfo).date() != (reporting_date or now.date()):
+            rejected["outside_date"] += 1
             continue
         if BACKGROUND.search(article.title):
+            rejected["background"] += 1
             continue
         dated.append((published, article))
     for published, article in sorted(dated, key=lambda item: item[0], reverse=True):
         if not relevant(profile, _words(article.title + " " + article.summary)):
+            rejected["irrelevant"] += 1
             continue
-        if not re.fullmatch(r'https?://[^\s/?#][^\s<>"]*', article.link, re.I):
+        key = article_key(article.link)
+        if key is None:
+            rejected["invalid_url"] += 1
             continue
-        try:
-            url = urlsplit(article.link)
-            if not url.hostname or url.username is not None:
-                continue
-        except ValueError:
-            continue
-        query = urlencode(
-            [
-                (k, v)
-                for k, v in parse_qsl(url.query)
-                if not k.startswith("utm_") and k not in {"fbclid", "gclid"}
-            ]
-        )
-        key = (url.hostname, url.path.rstrip("/"), query)
         title = _words(article.title)
         if key in urls or any(
             SequenceMatcher(None, title, old).ratio() >= settings.headline_similarity
             for old in headlines
         ):
+            rejected["duplicate"] += 1
+            continue
+        if len(articles) >= limit:
+            rejected["limit"] += 1
             continue
         headlines.append(title)
         urls.add(key)
@@ -173,6 +264,4 @@ def select_articles(
                 update={"publish_time": published.astimezone(now.tzinfo).isoformat()}
             )
         articles.append(article)
-        if len(articles) >= limit:
-            break
     return articles

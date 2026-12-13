@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import date, datetime
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 
 class ApiModel(BaseModel):
@@ -82,10 +82,13 @@ class NewsArticle(ApiModel):
     link: str = ""
     publish_time: int | str | None = None
     summary: str = ""
+    # Internal search metadata. Do not send it to the summary model or chat.
+    engines: list[str] = Field(default_factory=list, exclude=True)
 
 
 class SummarizedArticle(NewsArticle):
     news_summary: str
+    search_sources: list[str]
 
 
 class StockNewsSummary(ApiModel):
@@ -94,9 +97,40 @@ class StockNewsSummary(ApiModel):
     instrument_resolved: bool = True
     article_count: int = Field(ge=0)
     articles: list[SummarizedArticle] = Field(default_factory=list)
+    searched_with: list[str] = Field(default_factory=list)
+    unavailable_searches: list[str] = Field(default_factory=list)
+
+
+class NewsRoute(ModelRoute):
+    fallback: str = "none"
+    search_provider: Literal["searxng", "combined"] = Field(default="searxng", alias="searchProvider")
+    supplemental_model: Literal["gpt-6-luna", "gpt-6.2-sol"] | None = Field(
+        default=None, alias="supplementalModel"
+    )
+    monthly_budget_usd: float = Field(default=10, ge=0, le=999999.99, multiple_of=0.01, alias="monthlyBudgetUsd")
+
+    @model_validator(mode="before")
+    @classmethod
+    def news_defaults(cls, data):
+        if not isinstance(data, dict):
+            return data
+        # A retry may restore a model-only route from before search was configurable.
+        if "primary" in data and not {"searchProvider", "search_provider"} & data.keys():
+            return {"searchProvider": "searxng", "fallback": "auto", **data}
+        if data.get("searchProvider", data.get("search_provider")) == "combined":
+            if not {"supplementalModel", "supplemental_model"} & data.keys():
+                return {"supplementalModel": "gpt-6-luna", **data}
+        return data
+
+    @model_validator(mode="after")
+    def validate_search(self):
+        if (self.search_provider == "combined") != (self.supplemental_model is not None):
+            raise ValueError("Only combined news search uses a supplemental model")
+        return self
 
 
 class StockNewsRequest(RoutedRequest):
+    routing: NewsRoute = Field(default_factory=NewsRoute)
     symbols: list[str] | None = None
     reporting_date: date | None = None
     max_news_per_symbol: int = Field(default=5, ge=1, le=20)

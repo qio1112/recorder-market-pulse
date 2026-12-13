@@ -6,8 +6,46 @@
     </header>
     <p v-if="loading">Checking models…</p>
     <form v-else-if="settings" @submit.prevent="save">
+      <fieldset :disabled="saving">
+        <legend>Daily market news</legend>
+        <div class="news-options">
+          <label>News search
+            <select v-model="news.searchProvider" @change="changeSearch">
+              <option value="searxng">SearXNG only</option>
+              <option value="combined">SearXNG + OpenAI Web Search</option>
+            </select>
+          </label>
+          <label v-if="combined">OpenAI search model
+            <select v-model="news.supplementalModel" @change="changed(news)">
+              <option v-for="m in searchModels" :key="m.id" :value="m.id">{{ label(m) }}</option>
+            </select>
+          </label>
+          <label>SearXNG summary model
+            <select v-model="news.primary" @change="changed(news)">
+              <option v-for="m in models" :key="m.id" :value="m.id">{{ label(m) }}</option>
+            </select>
+          </label>
+          <label>Summary fallback
+            <select v-model="news.fallback" @change="changed(news)">
+              <option value="auto">{{ news.primary === 'local' ? 'Auto · Backup local' : autoLabel(news.primary) }}</option>
+              <option value="none">Off</option>
+              <option v-for="m in models" :key="m.id" :value="m.id" :disabled="news.primary === m.id">{{ label(m) }}</option>
+            </select>
+          </label>
+          <label>Monthly news limit (USD)
+            <input type="number" required min="0" max="999999.99" step="0.01" v-model.number="news.monthlyBudgetUsd" @input="message = ''">
+          </label>
+        </div>
+        <p v-if="combined && !searchModels.some(m => m.id === news.supplementalModel && m.available)" class="error">
+          OpenAI Web Search requires an API key in Market Pulse. SearXNG can still run.
+        </p>
+        <p v-if="combined">Both providers search each symbol. OpenAI adds up to two searches per attempt at $0.01 each, plus model tokens.</p>
+        <p v-if="paidNewsSummary">The selected OpenAI summary model or fallback can incur token charges.</p>
+        <p v-else-if="!combined">SearXNG and local summaries have no OpenAI charges. Auto fallback uses only local models.</p>
+        <p>The limit covers OpenAI news searches and summaries. Each call reserves budget before it starts. Set 0 to block paid news calls.</p>
+      </fieldset>
       <div class="choices heading"><span>Service</span><span>Primary model</span><span>Fallback</span></div>
-      <div class="choices" v-for="(route, key) in settings" :key="key">
+      <div class="choices" v-for="(route, key) in otherSettings" :key="key">
         <strong>{{ serviceNames[key] }}</strong>
         <label>
           <span>Primary model</span>
@@ -42,7 +80,23 @@ import { getModels, getModelSettings, saveModelSettings, modelLabel, serviceName
 export default {
   data: () => ({ models: [], serviceNames, settings: null, message: '', error: false, loading: true, saving: false }),
   mounted() { this.load(); },
+  computed: {
+    news() { return this.settings.stock_news; },
+    combined() { return this.news.searchProvider === 'combined'; },
+    paidNewsSummary() {
+      return this.models.some(m => !m.local && [this.news.primary, this.news.fallback].includes(m.id));
+    },
+    searchModels() { return this.models.filter(m => !m.local); },
+    otherSettings() {
+      return Object.fromEntries(Object.entries(this.settings).filter(([key]) => key !== 'stock_news'));
+    }
+  },
   methods: {
+    changeSearch() {
+      if (this.combined) this.news.supplementalModel = 'gpt-6-luna';
+      else delete this.news.supplementalModel;
+      this.message = '';
+    },
     label(m) {
       return modelLabel(m) + (m.available ? '' : m.local ? ' (offline)' : ' (no API key)');
     },
@@ -91,7 +145,12 @@ a { color:#006a80; text-decoration:none; font-weight:700; }
 .heading { font-size:.76rem; color:#52606d; text-transform:uppercase; font-weight:700; }
 label { min-width:0; }
 label span { display:none; }
-select { width:100%; padding:.42rem; border:1px solid #bcccdc; background:white; color:#102a43; border-radius:4px; }
+select,input { box-sizing:border-box; width:100%; min-width:0; padding:.42rem; border:1px solid #bcccdc; background:white; color:#102a43; border-radius:4px; }
+fieldset { min-width:0; margin:0 0 .8rem; padding:.8rem; border:1px solid #d6e2ea; border-radius:6px; background:#f6fafc; }
+legend { font-weight:700; padding:0 .25rem; }
+.news-options { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%, 200px), 1fr)); gap:.65rem; }
+.news-options label { display:grid; gap:.35rem; font-size:.8rem; color:#334e68; }
+fieldset p:not(.error) { font-size:.8rem; color:#52606d; }
 footer { margin-top:.75rem; }
 footer p { color:#52606d; font-size:.8rem; }
 p { color:#007265; margin:.5rem 0 0; }
