@@ -8,7 +8,7 @@
 - `url_reader/` contains the optional MCP page reader and its restricted outbound proxy.
 - `docs/`: implementation-oriented architecture and flow documentation.
 - `docker-compose.yml`: local/production container topology.
-- `build.sh`: selective frontend, backend, and Market Pulse build/deployment helper.
+- `build.sh` builds the frontend, backend, Market Pulse and URL reader by default. The frontend ships in the backend image. The reader and proxy share one image.
 
 ## Runtime Topology
 

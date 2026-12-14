@@ -94,10 +94,9 @@ select {
   min-width: 12rem;
   border: 1px solid #bcccdc;
   border-radius: 4px;
-  padding: 0.55rem 0.65rem;
   background: #ffffff;
   color: #102a43;
-  font: inherit;
+  font-family: inherit;
 }
 
 .block-head {

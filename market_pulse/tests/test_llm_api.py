@@ -100,6 +100,15 @@ def post_searxng(client, runtime):
         runtime.providers = original
 
 
+def test_news_api_accepts_typed_rows_and_rejects_invalid_topics(client, runtime, monkeypatch):
+    monkeypatch.setattr("main.llm.services.stock_news.service.get_default_news_symbols_from_file",
+                        lambda: ["AAPL", "topic:黄金价格"])
+    assert client.get("/news/symbols", headers=headers()).json() == ["AAPL", "topic:黄金价格"]
+    for row in ("topic:gold\nAMD", "topic:gold!", "topic:", "gold price", "bad:gold", ""):
+        assert client.post("/news/stock-summary", json={"symbols": [row]}, headers=headers()).status_code == 422
+    assert not runtime.client.calls
+
+
 def test_all_routes_and_aliases(client, runtime):
     runtime.client.script.extend(
         [
@@ -226,7 +235,7 @@ def test_yahoo_and_searxng_share_a_summary_and_deduplicate_links(client, runtime
     assert [a["title"] for a in results] == ["Apple unveils new products", "Apple opens a new factory"]
     assert all("link" not in a for a in results)
     first, second = response.json()["summaries"][0]["articles"]
-    assert first["link"] == "https://example.test"
+    assert first["link"] == "https://example.test/?utm_campaign=yahoo"
     assert first["search_sources"] == ["SearXNG", "Yahoo Finance"]
     assert second["search_sources"] == ["Yahoo Finance"]
 
@@ -576,6 +585,25 @@ def combined_news(client, runtime, tmp_path, monkeypatch):
         return client.post("/news/stock-summary", json=body, headers=headers())
 
     return post, requests
+
+
+def test_combined_topic_uses_the_phrase_once_without_instrument_fields(combined_news, monkeypatch):
+    import json
+
+    monkeypatch.setattr("main.llm.services.stock_news.service.get_default_news_symbols_from_file",
+                        lambda: ["topic:gold price"])
+    post, requests = combined_news
+    link = "https://example.test/gold"
+    result = post(sources=[link], stories=[dict(title="Gold price rises", summary="Gold prices rose.",
+                  publisher="Example", link=link, publish_time="2026-01-02")])
+    assert result.status_code == 200 and len(requests) == 1
+    payload = json.loads(requests[0]["input"][1]["content"])
+    assert payload["query"] == payload["topic"] == "gold price"
+    assert "symbol" not in payload and "instrument" not in payload
+    summary, = result.json()["summaries"]
+    assert summary["symbol"] == "topic:gold price"
+    assert summary["searched_with"] == ["SearXNG", "OpenAI Web Search"]
+    assert summary["articles"][0]["link"] == link
 
 
 def test_luna_news_checks_tool_sources_date_and_cost(client, combined_news, caplog):

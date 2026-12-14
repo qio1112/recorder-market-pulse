@@ -7,21 +7,33 @@ from itertools import zip_longest
 from urllib.parse import urlsplit
 
 from main.data_source.instrument_profile import Profile
+from main.data_source.news_inputs import Topic
 from main.llm.schemas import NewsArticle, SummarizedArticle
 
 from .config import NewsSettings
 from .schemas import WebReport
 
+YAHOO = "Yahoo Finance"
 
-def query_for(profile: Profile) -> str:
+
+def log_subject(profile: Profile | Topic) -> str:
+    # A topic is a user-entered search query. Diagnostics only need its type.
+    return "topic" if isinstance(profile, Topic) else profile.symbol
+
+
+def query_for(profile: Profile | Topic) -> str:
+    if isinstance(profile, Topic):
+        return profile.name
     if profile.kind == "ETF":
         return f"{profile.exposure} market news"
     qualifier = profile.industry.split(" - ")[0] or "business"
     return f"{profile.name} {qualifier} news"
 
 
-def subject_for(profile: Profile) -> str:
+def subject_for(profile: Profile | Topic) -> str:
     """Short news subject for providers that return few matches for legal names."""
+    if isinstance(profile, Topic):
+        return profile.name
     if profile.kind == "ETF":
         return profile.exposure
     subject = re.sub(r"(?i)(?:\.com)?[,\s]+(?:inc|corporation|corp|ltd|plc)\.?$", "", profile.name)
@@ -61,7 +73,11 @@ def _words(value: str) -> str:
     return " ".join(re.findall(r"\w+", value))
 
 
-def relevant(profile: Profile, text: str) -> bool:
+def relevant(profile: Profile | Topic, text: str) -> bool:
+    if isinstance(profile, Topic):
+        # Topic results may use inflections, translations or unspaced scripts.
+        # The summary step checks the subject without requiring an issuer alias.
+        return True
     if profile.kind == "ETF":
         words = set(_words(profile.exposure).split()) - {
             "short",
@@ -121,13 +137,31 @@ def prior_session_recap(text: str, day: date) -> bool:
     return bool(match and match[1].lower() != day.strftime("%A").lower())
 
 
-def matches_news_page(profile: Profile, text: str, published_at: str | None, now: datetime, day: date) -> bool:
+def on_reporting_day(value, now: datetime, day: date) -> bool:
+    published = _date(value, now)
+    return published is not None and published <= now and published.astimezone(now.tzinfo).date() == day
+
+
+def matches_news_page(profile: Profile | Topic, text: str, published_at: str | None, now: datetime, day: date) -> bool:
     """Reject conflicting reader evidence without changing the selected story."""
-    if published_at:
-        published = _date(published_at, now)
-        if not published or published > now or published.astimezone(now.tzinfo).date() != day:
-            return False
+    if published_at and not on_reporting_day(published_at, now, day):
+        return False
     return relevant(profile, _words(text)) and not prior_session_recap(text, day)
+
+
+def apply_page_dates(
+    articles: list[NewsArticle], dates: dict[str, str], now: datetime, day: date,
+) -> list[NewsArticle]:
+    """Fill missing times only. A failed read never invalidates a search snippet."""
+    results = []
+    for article in articles:
+        stamp = dates.get(article.link)
+        if article.publish_time is None and stamp:
+            if not on_reporting_day(stamp, now, day):
+                continue
+            article = article.model_copy(update={"publish_time": stamp})
+        results.append(article)
+    return sorted(results, key=lambda article: article.publish_time is None)
 
 
 def article_key(link: str):
@@ -158,6 +192,13 @@ def clean_summary(text: str) -> str:
     return re.sub(r"(?<=[.!?])(?:\s*[\[(]\d+(?:,\s*\d+)*[\])](?=\s|$)|\s+\d+$)", "", text.strip())
 
 
+def story_priority(article: SummarizedArticle) -> int:
+    """Preserve model order within each source tier, including in combined mode."""
+    if YAHOO in article.search_sources:
+        return 0
+    return 1 if article.publish_time is not None else 2
+
+
 def merge_stories(
     primary: list[SummarizedArticle], supplemental: list[SummarizedArticle],
     limit: int, settings: NewsSettings,
@@ -165,25 +206,23 @@ def merge_stories(
     """Share the limit between providers and credit both for a matching source."""
     by_url = {}
     titles, paragraphs = [], set()
-    for pair in zip_longest(primary, supplemental):
-        for article in pair:
-            if article is None:
-                continue
-            key = article_key(article.link)
-            if key in by_url:
-                saved = by_url[key]
-                saved.search_sources = list(dict.fromkeys(saved.search_sources + article.search_sources))
-                continue
-            title = _words(article.title)
-            paragraph = _words(article.news_summary)
-            if len(by_url) >= limit or paragraph in paragraphs or any(
-                SequenceMatcher(None, title, old).ratio() >= settings.headline_similarity
-                for old in titles
-            ):
-                continue
-            by_url[key] = article.model_copy()
-            titles.append(title)
-            paragraphs.add(paragraph)
+    interleaved = (item for pair in zip_longest(primary, supplemental) for item in pair if item is not None)
+    for article in sorted(interleaved, key=story_priority):
+        key = article_key(article.link)
+        if key in by_url:
+            saved = by_url[key]
+            saved.search_sources = list(dict.fromkeys(saved.search_sources + article.search_sources))
+            continue
+        title = _words(article.title)
+        paragraph = _words(article.news_summary)
+        if len(by_url) >= limit or paragraph in paragraphs or any(
+            SequenceMatcher(None, title, old).ratio() >= settings.headline_similarity
+            for old in titles
+        ):
+            continue
+        by_url[key] = article.model_copy()
+        titles.append(title)
+        paragraphs.add(paragraph)
     return list(by_url.values())
 
 
@@ -221,35 +260,70 @@ def cited_articles(report: WebReport, sources: set[str], day: date, rejected: Co
 
 
 def select_articles(
-    profile: Profile,
+    profile: Profile | Topic,
     results: list[NewsArticle],
     now: datetime,
     limit: int,
     settings: NewsSettings,
     reporting_date: date | None = None,
     *,
+    allow_undated: bool = False,
     rejected: Counter | None = None,
 ) -> list[NewsArticle]:
     if rejected is None:
         rejected = Counter()
-    urls, headlines, articles = set(), [], []
-    dated = []
+    day = reporting_date or now.date()
+    dated, undated = [], []
+    outside_day = set()
     for article in results:
         published = _date(article.publish_time, now)
-        if published is None:
-            rejected["undated"] += 1
-            continue
-        if published > now or published.astimezone(now.tzinfo).date() != (reporting_date or now.date()):
+        if published is not None and (published > now or published.astimezone(now.tzinfo).date() != day):
+            outside_day.add(article_key(article.link))
             rejected["outside_date"] += 1
             continue
         if BACKGROUND.search(article.title):
             rejected["background"] += 1
             continue
-        dated.append((published, article))
-    for published, article in sorted(dated, key=lambda item: item[0], reverse=True):
         if not relevant(profile, _words(article.title + " " + article.summary)):
             rejected["irrelevant"] += 1
             continue
+        if published is None:
+            # Do not treat an unsupported timestamp (e.g. "3 weeks ago")
+            # as a missing date and accidentally revive a stale story.
+            stamp = article.publish_time
+            missing = stamp is None or str(stamp).strip().lower() in {"", "unknown", "undated", "n/a"}
+            # A live feed can fill gaps in today's report, but cannot establish
+            # what was current on an earlier reporting day during a retry.
+            if allow_undated and missing and day == now.date():
+                undated.append(article.model_copy(update={"publish_time": None}))
+            else:
+                rejected["undated" if missing else "invalid_date"] += 1
+            continue
+        if isinstance(article.publish_time, str) and article.publish_time.lower().endswith(
+            (" ago", "just now")
+        ):
+            article = article.model_copy(
+                update={"publish_time": published.astimezone(now.tzinfo).isoformat()}
+            )
+        dated.append((published, article))
+    ranked = [article for _, article in sorted(dated, key=lambda item: item[0], reverse=True)]
+    # The two searches can return the same URL with different metadata.
+    for article in undated:
+        if article_key(article.link) in outside_day:
+            rejected["outside_date"] += 1
+        else:
+            ranked.append(article)
+    return distinct_articles(ranked, limit, settings, rejected)
+
+
+def distinct_articles(
+    ranked: list[NewsArticle], limit: int, settings: NewsSettings, rejected: Counter | None = None,
+) -> list[NewsArticle]:
+    """Keep the first eligible copy of each story in the caller's preferred order."""
+    if rejected is None:
+        rejected = Counter()
+    urls, headlines, articles = set(), [], []
+    for article in ranked:
         key = article_key(article.link)
         if key is None:
             rejected["invalid_url"] += 1
@@ -266,11 +340,5 @@ def select_articles(
             continue
         headlines.append(title)
         urls.add(key)
-        if isinstance(article.publish_time, str) and article.publish_time.lower().endswith(
-            (" ago", "just now")
-        ):
-            article = article.model_copy(
-                update={"publish_time": published.astimezone(now.tzinfo).isoformat()}
-            )
         articles.append(article)
     return articles

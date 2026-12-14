@@ -9,20 +9,20 @@ FRONTEND_PATH="./recorder-frontend"
 DOCKER_PUSH=false
 RUN_DOCKER_COMPOSE=true
 
-# Build targets: 1=frontend, 2=backend, 3=market-pulse, 4=optional reader and proxy
+# Build targets: 1=frontend, 2=backend, 3=market-pulse, 4=shared reader and proxy image
 BUILD_FRONTEND=true
 BUILD_BACKEND=true
 BUILD_MARKET_PULSE=true
-BUILD_READER=false
+BUILD_READER=true
 SKIP_BUILD=false
 
 usage() {
   cat <<'EOF'
 Usage: ./build.sh [options]
   --env-file <path>       Path to .env file (default: .env)
-  --build <list>          Targets: 1=frontend, 2=backend, 3=market-pulse, 4=url-reader (default: 1,2,3)
+  --build <list>          Targets: 1=frontend, 2=backend, 3=market-pulse, 4=url-reader (default: 1,2,3,4)
   --skip-build            Skip all build steps (frontend/backend/images) and just run docker compose
-  --docker-push           After build, push images defined in docker-compose.yml
+  --docker-push           Push the selected images to Docker Hub after building
   --run-docker-compose <true|false>  Whether to run docker compose up (default: true)
   --help                  Show this help
 EOF

@@ -262,11 +262,9 @@ export default {
 }
 
 .calendar-month-input {
-  padding: 8px 10px;
   border-radius: 4px;
   border: 1px solid #cbd5e1;
   background: #fff;
-  font-size: 14px;
   color: #111827;
 }
 

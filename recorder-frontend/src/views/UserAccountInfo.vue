@@ -230,9 +230,7 @@ export default {
   border: 1px solid #d9e2ec;
   border-radius: 4px;
   color: #102a43;
-  font: inherit;
-  font-size: 0.92rem;
-  padding: 0.55rem 0.65rem;
+  font-family: inherit;
 }
 
 .form-field input:focus {

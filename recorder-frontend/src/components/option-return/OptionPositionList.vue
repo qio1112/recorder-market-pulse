@@ -681,10 +681,8 @@ export default {
 input,
 select {
   width: 100%;
-  padding: 0.48rem 0.6rem;
   border-radius: 4px;
   border: 1px solid #cfd7e2;
-  font-size: 0.8rem;
   background: #ffffff;
 }
 

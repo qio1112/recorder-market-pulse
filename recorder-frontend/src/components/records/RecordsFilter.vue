@@ -220,7 +220,6 @@ input,
 select {
   width: 100%;
   box-sizing: border-box;
-  padding: 0.55rem 0.65rem;
   border-radius: 4px;
   border: 1px solid #cfd7e2;
   font-size: 0.75rem;
@@ -259,7 +258,7 @@ select {
 }
 
 .add-btn {
-  padding: 0.55rem 0.9rem;
+  padding: 0.48rem 0.9rem;
   border-radius: 4px;
   border: 1px solid #cfd7e2;
   background: #f7fafc;

@@ -7,6 +7,7 @@ from zoneinfo import ZoneInfo
 from openai import APIError
 
 from main.data_source.instrument_profile import ProfileResolver
+from main.data_source.news_inputs import TOPIC_PREFIX, Topic
 from main.data_source.stock_news import get_default_news_symbols_from_file
 from main.llm.providers import NoLlmProviderAvailable
 from main.llm.runtime.contracts import Context
@@ -18,18 +19,23 @@ from main.llm.tools.web_search import SearchUnavailable, SearxngMcpSearch
 from main.utils.rate_limit import is_rate_limited
 
 from .config import CONFIG
-from .feeds import SEARXNG, YAHOO, searxng_news, yahoo_news
-from .prompts import ENRICHED_SUMMARY_PROMPT, SUMMARY_PROMPT, WEB_PROMPT, evidence, web_request
+from .feeds import SEARXNG, Feed, searxng_news, yahoo_news
+from .prompts import ENRICHED_SUMMARY_PROMPT, SUMMARY_PROMPT, WEB_PROMPT, evidence, for_subject, web_request
 from .retrieval import (
     BACKGROUND,
+    YAHOO,
+    apply_page_dates,
     article_key,
     cited_articles,
     clean_summary,
+    distinct_articles,
+    log_subject,
     matches_news_page,
     merge_stories,
     prior_session_recap,
     query_for,
     select_articles,
+    story_priority,
     subject_for,
 )
 from .schemas import EvidenceSummary, Output, Request, WebReport
@@ -40,9 +46,7 @@ SEARCH_FAILURES = (SearchUnavailable, NoLlmProviderAvailable, NewsBudgetExceeded
 
 
 def tracked_symbols() -> list[str]:
-    return list(
-        dict.fromkeys(s.strip().upper() for s in get_default_news_symbols_from_file() if s.strip())
-    )
+    return get_default_news_symbols_from_file()
 
 
 class StockNewsService:
@@ -66,14 +70,16 @@ class StockNewsService:
         articles = []
         summarized = []
         unsupported = False
-        passes = [("focused", query_for(profile)), ("broader", subject_for(profile))]
+        passes = [("focused", query_for(profile))]
+        if not isinstance(profile, Topic):
+            passes.append(("broader", subject_for(profile)))
         for stage, query in passes[:self.config.max_calls]:
             content = web_request(
                 profile, query, day, self.config.timezone, limit - len(articles), stage, previous + articles
             )
             try:
                 turn = await session.turn(
-                    [{"role": "system", "content": WEB_PROMPT}, {"role": "user", "content": content}],
+                    [{"role": "system", "content": for_subject(WEB_PROMPT, profile)}, {"role": "user", "content": content}],
                     schema=WebReport,
                     web_search_limit=1,
                 )
@@ -83,7 +89,7 @@ class StockNewsService:
             except SEARCH_FAILURES as exc:
                 log.warning(
                     "%s news symbol=%s search=openai pass=%s reason=%s status=%s retained=%d",
-                    session.context.trace, profile.symbol, stage, type(exc).__name__,
+                    session.context.trace, log_subject(profile), stage, type(exc).__name__,
                     getattr(exc, "status_code", None), len(articles),
                 )
                 if articles:
@@ -111,7 +117,7 @@ class StockNewsService:
             log.info(
                 "%s news symbol=%s search=openai pass=%s status=%s sources=%d candidates=%d "
                 "retained=%d rejected=%s",
-                session.context.trace, profile.symbol, stage, report.status, len(turn.sources),
+                session.context.trace, log_subject(profile), stage, report.status, len(turn.sources),
                 len(report.stories), len(articles), dict(rejected),
             )
             summarized = [
@@ -127,8 +133,8 @@ class StockNewsService:
 
     async def run(self, request: Request, context: Context) -> Output:
         context.news_budget_usd = request.routing.monthly_budget_usd
-        symbols = request.symbols or tracked_symbols()
-        cleaned = list(dict.fromkeys(s.strip().upper() for s in symbols if s.strip()))
+        # Both the request and the file parser produce ordered, unique row keys.
+        inputs = request.symbols or tracked_symbols()
         semaphore = asyncio.Semaphore(min(request.max_workers, self.config.workers))
         now = context.now.astimezone(ZoneInfo(self.config.timezone))
         day = request.reporting_date or now.date()
@@ -144,26 +150,27 @@ class StockNewsService:
                 )
             return await searches[key]
 
-        async def summarize(symbol):
+        async def summarize(row):
+            topic = Topic(row.removeprefix(TOPIC_PREFIX)) if row.startswith(TOPIC_PREFIX) else None
             try:
                 async with semaphore, self.workers:
-                    return await generate(symbol)
+                    return await generate(row, topic)
             except Exception as exc:
                 log.warning(
-                    "%s news symbol=%s reason=%s", context.trace, symbol[:31], type(exc).__name__
+                    "%s news symbol=%s reason=%s", context.trace, "topic" if topic else row, type(exc).__name__
                 )
                 raise
 
-        async def generate(symbol):
+        async def generate(row, topic):
             try:
-                profile = await self.resolver.resolve(symbol)
+                profile = topic or await self.resolver.resolve(row)
             except Exception as exc:
                 if not is_rate_limited(exc):
                     raise
-                log.warning("%s news symbol=%s profile rate_limited", context.trace, symbol)
+                log.warning("%s news symbol=%s profile rate_limited", context.trace, row)
                 return (
                     StockNewsSummary(
-                        symbol=symbol, article_count=0, instrument_resolved=False, rate_limited=True,
+                        symbol=row, article_count=0, instrument_resolved=False, rate_limited=True,
                         summary="Instrument verification was temporarily rate limited.",
                     ),
                     None, None, False,
@@ -171,7 +178,7 @@ class StockNewsService:
             if not profile:
                 return (
                     StockNewsSummary(
-                        symbol=symbol,
+                        symbol=row,
                         article_count=0,
                         instrument_resolved=False,
                         summary="Insufficient verified information to identify this instrument.",
@@ -180,23 +187,26 @@ class StockNewsService:
                     None,
                     False,
                 )
-            log.info(
-                "%s profile symbol=%s source=%s age_seconds=%d",
-                context.trace,
-                symbol,
-                profile.source,
-                (datetime.now(timezone.utc) - profile.retrieved).total_seconds(),
-            )
+            symbol = log_subject(profile)
             limit = request.max_news_per_symbol
             session = self.runtime.session(self.config, context)
             searched, unavailable = [], []
             supplemental_model = request.routing.supplemental_model
-            web, yahoo = await asyncio.gather(
-                searxng_news(search, profile, now, day, limit, self.config, context.trace),
-                yahoo_news(profile, now, day, limit, self.config, context.trace),
-            )
+            web_search = searxng_news(search, profile, now, day, limit, self.config, context.trace)
+            if topic:
+                web, yahoo = await web_search, Feed([])
+                feeds = [(SEARXNG, web)]
+            else:
+                log.info(
+                    "%s profile symbol=%s source=%s age_seconds=%d", context.trace, symbol,
+                    profile.source, (datetime.now(timezone.utc) - profile.retrieved).total_seconds(),
+                )
+                web, yahoo = await asyncio.gather(
+                    web_search, yahoo_news(profile, now, day, limit, self.config, context.trace),
+                )
+                feeds = [(SEARXNG, web), (YAHOO, yahoo)]
             limited = web.limited or yahoo.limited
-            for name, feed in ((SEARXNG, web), (YAHOO, yahoo)):
+            for name, feed in feeds:
                 if feed.error is None or feed.articles:
                     searched.append(name)
                 if feed.error is not None:
@@ -267,7 +277,7 @@ class StockNewsService:
                 summary = f"No verified news{qualifier} for {day.isoformat()}."
             return (
                 StockNewsSummary(
-                    symbol=symbol,
+                    symbol=row,
                     summary=summary,
                     article_count=len(used),
                     rate_limited=limited,
@@ -289,27 +299,37 @@ class StockNewsService:
                 sources[article_key(article.link)] = [f"{SEARXNG} ({engines})" if engines else SEARXNG]
             for article in yahoo.articles:
                 sources.setdefault(article_key(article.link), []).append(YAHOO)
-            articles = select_articles(
-                profile, web.articles + yahoo.articles, now, limit, self.config, day
-            )
-            # A Yahoo hit may win the merge. Only fetch the URL actually
-            # supplied by SearXNG and keep the winning article for attribution.
-            prompt = SUMMARY_PROMPT
-            content = evidence(profile, articles, day)
+            # Each feed is already ranked and filtered. Reserve the first slots
+            # for Yahoo, even if a web copy has a newer timestamp.
+            articles = distinct_articles(yahoo.articles + web.articles, limit, self.config)
+            # Only open URLs supplied by SearXNG, even if Yahoo won the merge.
+            prompt = for_subject(SUMMARY_PROMPT, profile)
+            excerpts = articles
             if self.enrichment and web.articles:
                 web_urls = {article_key(a.link): a.link for a in web.articles}
+                dates = {}
                 excerpts = await self.enrichment.enrich(
                     articles, reads, seconds=30,
                     url_for=lambda a: web_urls.get(article_key(a.link)),
                     accept=lambda page: matches_news_page(profile, page.text, page.published_at, now, day),
+                    matched_dates=dates,
                 )
-                if excerpts != articles:
-                    candidate = evidence(profile, excerpts, day)
-                    if fits_context(session, [
-                        {"role": "system", "content": ENRICHED_SUMMARY_PROMPT},
-                        {"role": "user", "content": candidate},
-                    ]):
-                        prompt, content = ENRICHED_SUMMARY_PROMPT, candidate
+                # Keep evidence IDs aligned with the original links even if
+                # an undated hit turns out to be from a different day.
+                if dates:
+                    articles = apply_page_dates(articles, dates, now, day)
+                    excerpts = apply_page_dates(excerpts, dates, now, day)
+                    if not articles:
+                        return []
+            content = evidence(profile, articles, day)
+            if excerpts != articles:
+                candidate = evidence(profile, excerpts, day)
+                enriched_prompt = for_subject(ENRICHED_SUMMARY_PROMPT, profile)
+                if fits_context(session, [
+                    {"role": "system", "content": enriched_prompt},
+                    {"role": "user", "content": candidate},
+                ]):
+                    prompt, content = enriched_prompt, candidate
 
             def validate(output: EvidenceSummary):
                 stories = {}
@@ -344,15 +364,16 @@ class StockNewsService:
                     EvidenceSummary,
                     validate,
                 )
-            return [
+            stories = [
                 SummarizedArticle(
                     **articles[story.article_id - 1].model_dump(), news_summary=story.summary,
                     search_sources=sources[article_key(articles[story.article_id - 1].link)],
                 )
                 for story in output.stories
             ]
+            return sorted(stories, key=story_priority)
 
-        tasks = [asyncio.create_task(summarize(symbol)) for symbol in cleaned]
+        tasks = [asyncio.create_task(summarize(row)) for row in inputs]
         try:
             results = await asyncio.gather(*tasks)
         except Exception:

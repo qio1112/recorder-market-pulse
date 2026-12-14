@@ -15,6 +15,7 @@ PREFIX = "/admin/job-symbols/"
 AFTER = PREFIX + "STOCK_AFTER_CLOSE_REFRESH"
 OPTIONS = PREFIX + "STOCK_OPTION_DATA_UPDATE"
 COMBINE = PREFIX + "COMBINE_EXPIRED_OPTION_PARQUET"
+NEWS = PREFIX + "MARKET_NEWS_SUMMARY_RECORD"
 
 
 def headers(scope="symbols", admin=True):
@@ -79,6 +80,68 @@ def test_subsets_do_not_remove_unchecked_symbols(client, tmp_path):
     assert draft(client, COMBINE)["option"]["symbols"] == ["AAPL", "AMD"]
 
 
+def test_save_only_returns_current_versions_for_changed_and_unchanged_lists(client):
+    edits = draft(client, AFTER)
+    for edit in edits.values():
+        edit["selected"] = []
+    edits["option"]["symbols"].append("AMD")
+    saved = client.put(AFTER, json=edits).json()
+    assert saved["saved"]
+    latest = draft(client, AFTER)
+    assert saved["versions"] == {key: edit["version"] for key, edit in latest.items()}
+    assert saved["versions"]["stock"] == edits["stock"]["version"]
+    assert saved["versions"]["option"] != edits["option"]["version"]
+    assert latest["option"]["symbols"] == ["AAPL", "SPY", "AMD"]
+    assert client.put(AFTER, json=edits).status_code == 409
+
+
+def test_save_only_then_run_with_new_news_types(client, tmp_path):
+    edit = draft(client, NEWS)
+    rows = ["topic:AMD", "topic:Gold price", "MSFT"]
+    edit["news"].update(symbols=rows, selected=[])
+    saved = client.put(NEWS, json=edit).json()
+    assert (tmp_path / "news_symbols.txt").read_text() == "topic:AMD\ntopic:Gold price\nMSFT\n"
+    edit["news"].update(version=saved["versions"]["news"], original=rows, selected=["topic:AMD"])
+    assert client.put(NEWS, json=edit).json() == saved
+
+
+def test_topic_edits_and_selection_round_trip_without_rewriting_legacy_rows(client, tmp_path):
+    edit = draft(client, NEWS)
+    rows = ["AMD", "topic:gold price", "topic:黄金价格", "topic:सोने की कीमत", "topic:سعر الذهب 2026"]
+    edit["news"].update(symbols=rows, selected=[rows[2]])
+    assert client.put(NEWS, json=edit).status_code == 200
+    assert (tmp_path / "news_symbols.txt").read_text() == "\n".join(rows) + "\n"
+    assert client.put(NEWS, json=edit).status_code == 409
+    latest = draft(client, NEWS)
+    assert latest["news"]["symbols"] == rows
+    latest["news"]["symbols"][0] = "topic:AMD"
+    latest["news"]["selected"] = ["topic:AMD"]
+    assert client.put(NEWS, json=latest).status_code == 200
+    assert draft(client, NEWS)["news"]["symbols"][0] == "topic:AMD"
+
+
+@pytest.mark.parametrize("row", [
+    "topic:", "topic:   ", "topic:gold\nprice", "topic:gold\r", "topic:gold\tprice",
+    "topic:gold\u2028price", "topic:gold\u200bprice", "topic:gold!", "topic:oil/gas",
+    "topic:gold💰", "topic:gold_price", "topic:\u0301", "topic:" + "金" * 301,
+    "gold price", "other:AMD",
+])
+def test_invalid_news_rows_are_rejected_even_when_unchecked(client, tmp_path, row):
+    edit = draft(client, NEWS)
+    edit["news"]["symbols"].append(row)
+    assert client.put(NEWS, json=edit).status_code == 400
+    assert (tmp_path / "news_symbols.txt").read_text() == "AMD\n"
+
+
+def test_topics_are_news_only_and_case_variants_cannot_duplicate(client):
+    edit = draft(client, OPTIONS)
+    edit["option"]["symbols"].append("topic:Gold")
+    assert client.put(OPTIONS, json=edit).status_code == 400
+    edit = draft(client, NEWS)
+    edit["news"]["symbols"].extend(["topic:Gold", "topic:gold"])
+    assert client.put(NEWS, json=edit).status_code == 400
+
+
 def test_conflict_reports_deltas_and_does_not_write_either_file(client, tmp_path):
     edits = draft(client, AFTER)
     edits["stock"]["symbols"].append("NVDA")
@@ -108,7 +171,6 @@ def test_concurrent_admins_across_shared_lists(client):
         (["ABC", "ABC"], ["ABC"]),
         (["../X"], ["../X"]),
         (["AMD"], ["SPY"]),
-        (["SPY"], []),
         (["SPY"], ["SPY", "SPY"]),
         (["SPY\nAMD"], ["SPY\nAMD"]),
     ],

@@ -1,5 +1,6 @@
 package com.yipeng.recorder.controller;
 
+import com.fasterxml.jackson.databind.JsonNode;
 import com.yipeng.recorder.exception.ForbiddenException;
 import com.yipeng.recorder.model.User;
 import com.yipeng.recorder.request.job.CreateScheduledJobConfigRequest;
@@ -100,6 +101,12 @@ public class AdminToolsController {
     @GetMapping("/jobs/configs/{id}/symbols")
     public ResponseEntity<Map<String, Object>> getJobSymbols(@PathVariable("id") Long id) {
         return ResponseEntity.ok(adminJobService.getJobSymbols(id, requireAdmin()));
+    }
+
+    @PutMapping("/jobs/configs/{id}/symbols")
+    public ResponseEntity<JsonNode> saveJobSymbols(@PathVariable("id") Long id,
+                                                    @RequestBody Map<String, JobSymbolEdit> edits) {
+        return ResponseEntity.ok(adminJobService.saveJobSymbols(id, requireAdmin(), edits));
     }
 
     @PostMapping("/jobs/configs/{id}/symbols/run")

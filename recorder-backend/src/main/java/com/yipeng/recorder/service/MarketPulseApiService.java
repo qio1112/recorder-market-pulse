@@ -300,9 +300,9 @@ public class MarketPulseApiService {
                 buildAuthorizedJsonRequest(null, admin, "symbols"), JsonNode.class, jobType).getBody();
     }
 
-    public void saveJobSymbols(String jobType, Map<String, JobSymbolEdit> edits, User admin) {
-        restTemplate.exchange(marketPulseBaseUrl + "/admin/job-symbols/{jobType}", HttpMethod.PUT,
-                buildAuthorizedJsonRequest(edits, admin, "symbols"), Void.class, jobType);
+    public JsonNode saveJobSymbols(String jobType, Map<String, JobSymbolEdit> edits, User admin) {
+        return restTemplate.exchange(marketPulseBaseUrl + "/admin/job-symbols/{jobType}", HttpMethod.PUT,
+                buildAuthorizedJsonRequest(edits, admin, "symbols"), JsonNode.class, jobType).getBody();
     }
 
     public List<String> getTrackedNewsSymbols() {

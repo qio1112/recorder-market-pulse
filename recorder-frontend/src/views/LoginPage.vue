@@ -116,8 +116,6 @@ input {
   width: 100%;
   border-radius: 4px;
   border: 1px solid #c7d5e4;
-  padding: 0.85rem 1rem;
-  font-size: 1rem;
   background: #fff;
   color: #0f2f46;
   transition: border-color 0.15s ease, box-shadow 0.15s ease;

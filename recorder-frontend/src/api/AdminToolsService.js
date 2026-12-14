@@ -40,6 +40,11 @@ export async function getJobSymbols(id) {
   return response.data;
 }
 
+export async function saveJobSymbols(id, edits) {
+  const response = await http.put('/admin-tools/jobs/configs/' + id + '/symbols', edits);
+  return response.data;
+}
+
 export async function saveSymbolsAndRun(id, edits) {
   const response = await http.post('/admin-tools/jobs/configs/' + id + '/symbols/run', edits);
   return response.data;

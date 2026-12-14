@@ -5,16 +5,16 @@ from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 
+from main.data_source.news_inputs import Topic
 from main.data_source.stock_news import get_symbol_news
 from main.llm.runtime.generation import log
 from main.llm.schemas import NewsArticle
 from main.llm.tools.web_search import SearchDegraded, SearchUnavailable
 from main.utils.rate_limit import is_rate_limited
 
-from .retrieval import article_key, query_for, select_articles, subject_for
+from .retrieval import article_key, log_subject, query_for, select_articles, subject_for
 
 SEARXNG = "SearXNG"
-YAHOO = "Yahoo Finance"
 
 # A timed-out yfinance call can keep running. Bound the actual blocking
 # calls across all groups, including those still finishing after timeout.
@@ -65,7 +65,7 @@ async def yahoo_news(profile, now, day, limit, config, trace) -> Feed:
 
 
 async def searxng_news(search, profile, now, day, limit, config, trace) -> Feed:
-    symbol = profile.symbol
+    symbol = log_subject(profile)
     # The day filter can be empty after UTC midnight. The short week query
     # recovers local-day articles. An unrestricted pass includes engines
     # without time-range support, still subject to the same date checks.
@@ -73,7 +73,8 @@ async def searxng_news(search, profile, now, day, limit, config, trace) -> Feed:
     articles = []
     successful = False
     subject = subject_for(profile)
-    broad = query_for(profile) if profile.kind == "ETF" else f"{subject} news"
+    # For topics only the time window changes. Preserve the original language.
+    broad = query_for(profile) if isinstance(profile, Topic) or profile.kind == "ETF" else f"{subject} news"
     for query, window in ((subject, "week"), (broad, None)):
         try:
             extra = await search(query, window)
@@ -95,12 +96,14 @@ async def searxng_news(search, profile, now, day, limit, config, trace) -> Feed:
         results.extend(extra)
         rejected = Counter()
         articles = select_articles(
-            profile, results, now, limit, config, day, rejected=rejected
+            profile, results, now, limit, config, day, allow_undated=True, rejected=rejected
         )
+        undated = sum(article.publish_time is None for article in articles)
         log.info(
-            "%s news symbol=%s search=searxng window=%s candidates=%d retained=%d rejected=%s",
-            trace, symbol, window or "all", len(results), len(articles), dict(rejected),
+            "%s news symbol=%s search=searxng window=%s candidates=%d retained=%d undated=%d rejected=%s",
+            trace, symbol, window or "all", len(results), len(articles), undated, dict(rejected),
         )
-        if len(articles) >= limit:
+        # Give the second search a chance to replace provisional undated hits.
+        if len(articles) - undated >= limit:
             break
     return Feed(articles)

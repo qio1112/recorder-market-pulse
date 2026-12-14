@@ -56,6 +56,42 @@ class CronServiceMarketNewsTests {
     }
 
     @Test
+    void mixedTopicsKeepTheirTypedKeysThroughRetriesAndRenderAsPhrases() throws Exception {
+        var selected = List.of("topic:黄金价格", " msft ", "topic:Gold price");
+        var group = List.of("MSFT", "topic:Gold price", "topic:黄金价格");
+        when(market.getTrackedNewsSymbols()).thenReturn(selected);
+        var plan = cron.planMarketNews(true, selected);
+        assertEquals(List.of(group), plan.groups());
+        assertEquals(plan.groups(), cron.planMarketNews(true, null).groups());
+        var mapper = new ObjectMapper();
+        var retry = mapper.readValue(mapper.writeValueAsBytes(plan), CronService.NewsPlan.class);
+        when(market.getStockNewsSummary(group, plan.date(), plan.routing())).thenReturn(mapper.readValue("""
+                {"summaries":[
+                  {"symbol":"topic:黄金价格","article_count":0,"summary":"No verified news."},
+                  {"symbol":"topic:Gold price","article_count":1,"articles":[
+                    {"news_summary":"Gold climbed.","link":"https://example.org/story","search_sources":["SearXNG"]}]},
+                  {"symbol":"msft","article_count":0,"summary":"No verified news."}
+                ]}
+                """, StockNewsSummaryResponse.class));
+        when(records.createRecord(any(), anyList(), anyList(), anyList(), same(admin), isNull(),
+                eq(true), anyMap())).thenAnswer(call -> {
+            Record record = call.getArgument(0);
+            record.setId(42L);
+            return record;
+        });
+        var record = cron.createMarketNewsRecords(retry, 60).get(0);
+        assertTrue(record.getContent().contains("**Topic · Gold price**\nGold climbed.\nhttps://example.org/story"));
+        assertTrue(record.getContent().contains("**Topic · 黄金价格**\nNo verified news."));
+        assertTrue(record.getTitle().contains("Gold price"));
+        assertEquals(List.of("MSFT", "topic:黄金价格"), retry.executionDetails().get("noNewsSymbols"));
+        verify(records).createRecord(any(), anyList(), anyList(),
+                eq(List.of("MARKET_NEWS_SUMMARY", "MARKET_PULSE", plan.date(), "MSFT", "NEWS_TOPIC")),
+                same(admin), isNull(), eq(true), eq(Map.of("source", "market_pulse", "summary_date", plan.date(),
+                        "symbols", "MSFT", "topics", "Gold price,黄金价格")));
+        assertTrue(cron.createMarketNewsRecords(retry, 60).isEmpty());
+    }
+
+    @Test
     void budgetFailureIsVisibleAndDoesNotCreateAnEmptyRecord() {
         var plan = cron.planMarketNews(false, List.of("AMD"));
         when(market.getStockNewsSummary(List.of("AMD"), plan.date(), plan.routing()))

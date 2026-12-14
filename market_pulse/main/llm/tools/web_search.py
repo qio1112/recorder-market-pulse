@@ -98,8 +98,9 @@ def articles_from_result(response, limit: int) -> list[NewsArticle]:
         title = str(row.get("title") or "").strip()[:300]
         if not title:
             continue
-        # Bing News through SearXNG often exposes "5 hours ago | Publisher"
-        # in metadata while leaving publishedDate null.
+        # When publishedDate is null, Brave News puts "7 hours ago" in
+        # pubdate and Bing News uses "5 hours ago | Publisher" in metadata.
+        pubdate = row.get("pubdate")
         metadata = row.get("metadata")
         age, _, source = metadata.partition(" | ") if isinstance(metadata, str) else ("", "", "")
         engines = row.get("engines")
@@ -116,6 +117,7 @@ def articles_from_result(response, limit: int) -> list[NewsArticle]:
                 publish_time=row.get("publishedDate")
                 or row.get("published_date")
                 or row.get("publish_time")
+                or (pubdate.strip() if isinstance(pubdate, str) else None)
                 or age.strip()
                 or None,
             )

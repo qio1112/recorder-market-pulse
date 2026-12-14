@@ -122,9 +122,7 @@ input {
   border: 1px solid #c7d5e4;
   border-radius: 4px;
   color: #0f2f46;
-  font: inherit;
-  font-size: 1rem;
-  padding: 0.85rem 1rem;
+  font-family: inherit;
 }
 
 input:focus {

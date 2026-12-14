@@ -722,18 +722,19 @@ textarea,
 select {
   width: 100%;
   box-sizing: border-box;
-  padding: 0.5rem 0.6rem;
   border: 1px solid #cbd5e1;
   border-radius: 4px;
   background: #ffffff;
   color: #1f2933;
-  font: inherit;
-  font-size: 0.8rem;
-  line-height: 1.45;
+  font-family: inherit;
+  font-weight: inherit;
   transition: border-color 0.15s ease, box-shadow 0.15s ease;
 }
 
 textarea {
+  padding: 0.5rem 0.6rem;
+  font-size: 0.8rem;
+  line-height: 1.45;
   min-height: 20rem;
   resize: vertical;
 }
@@ -754,6 +755,8 @@ input[type="checkbox"] {
 
 input[type="file"] {
   padding: 0.5rem;
+  font-size: 0.8rem;
+  line-height: 1.45;
   background: #f8fafc;
 }
 

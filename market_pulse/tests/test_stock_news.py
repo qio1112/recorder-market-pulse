@@ -54,15 +54,17 @@ def test_nested_yahoo_provider_and_alternative_link():
     assert result["link"] == "https://news.test/story"
 
 
-def test_get_default_news_symbols_from_news_symbols_file(monkeypatch):
+def test_get_default_news_symbols_from_news_symbols_file(monkeypatch, tmp_path):
     captured = {}
 
     def fake_get_resources_path(*subpaths):
         captured["subpaths"] = subpaths
-        return "/tmp/news_symbols.txt"
+        return tmp_path / "news_symbols.txt"
 
     monkeypatch.setattr("main.data_source.stock_news.get_resources_path", fake_get_resources_path)
-    monkeypatch.setattr("main.data_source.stock_news.get_symbols_from_file", lambda path: ["SPY"])
+    (tmp_path / "news_symbols.txt").write_bytes(
+        "spy\r\nSPY\r\n\r\ntopic:Gold price\r\ntopic:gold price\r\ntopic:黄金价格".encode()
+    )
 
-    assert get_default_news_symbols_from_file() == ["SPY"]
+    assert get_default_news_symbols_from_file() == ["SPY", "topic:Gold price", "topic:黄金价格"]
     assert captured["subpaths"] == ("symbols", "news_symbols.txt")

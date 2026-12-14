@@ -101,7 +101,9 @@ Keep this gateway mechanical. LLM-specific retries, provider fallbacks, prompts,
 
 ## Admin Jobs
 
-`GET /api/admin-tools/jobs/configs/{id}/symbols` reads the lists for the configured job. `POST /api/admin-tools/jobs/configs/{id}/symbols/run` reserves a manual execution, sends the versioned edits to Market Pulse and starts the worker after commit. A conflict rolls back the queued execution and passes the difference summary to the browser. The filesystem and database are separate stores. If the database commit fails after the file save, check the latest lists and execution history before retrying.
+`GET /api/admin-tools/jobs/configs/{id}/symbols` reads the lists for the configured job. `PUT` on the same path saves the complete lists through Market Pulse and returns the updated file versions. This action requires admin access and creates no execution.
+
+`POST /api/admin-tools/jobs/configs/{id}/symbols/run` requires at least one checked entry, reserves a manual execution, sends the versioned edits to Market Pulse and starts the worker after commit. Both save actions pass a conflict and its difference summary to the browser. For a run, a conflict also rolls back the queued execution. The filesystem and database are separate stores. If the database commit fails after the file save, check the latest lists and execution history before retrying.
 
 The DB-backed job framework consists of:
 
@@ -128,9 +130,9 @@ See [Scheduling and Admin Operations](./scheduling-and-admin.md) for lifecycle d
 
 ## Market-News Record Creation
 
-`MarketNewsSummaryRecordJobHandler` and the manual creation path use `CronService`. Spring takes the manual selection or fetches the default list from Market Pulse `GET /news/symbols`, sorts and partitions the symbols in threes, and calls `POST /news/stock-summary` concurrently for the groups. Both endpoints require a system `llm` token. The separate aggregate news endpoint still accepts the default list.
+`MarketNewsSummaryRecordJobHandler` and the manual creation path use `CronService`. Spring takes the manual selection or fetches the default list from Market Pulse `GET /news/symbols`, sorts and partitions ticker and topic rows in threes, and calls `POST /news/stock-summary` concurrently for the groups. Both endpoints require a system `llm` token. The separate aggregate news endpoint still accepts the default list.
 
-The coordinator takes completed responses in arrival order and checks each group against its assignment. It writes one public record per group through `RecordService`, then requests its Qdrant upsert. Each section begins with the symbol in bold. Each `articles[].news_summary` paragraph has its own original URL line. When `articles[].search_sources` is present, the record lists the search engines below that article’s URL in either search mode. A symbol without stories uses its summary notice. Spring tracks `rate_limited` responses in `rateLimitedSymbols` separately from `noNewsSymbols`. Throttled symbols still belong to their original record group.
+The coordinator takes completed responses in arrival order and checks each group against its assignment. It writes one public record per group through `RecordService`, then requests its Qdrant upsert. Each section begins with a bold ticker or topic heading. Spring keeps the `topic:` key intact for request and retry matching. The record metadata separates `topics` from `symbols`. Records with topics receive the `NEWS_TOPIC` label. Long phrases are shortened only in the record title. Each `articles[].news_summary` paragraph has its own original URL line. When `articles[].search_sources` is present, the record lists the search engines below that article’s URL in either search mode. A symbol without stories uses its summary notice. Spring tracks `rate_limited` responses in `rateLimitedSymbols` separately from `noNewsSymbols`. Throttled symbols still belong to their original record group.
 
 On partial failure, `JobExecutionService` carries the plan and saved IDs into the automatic retry. See [Market-news job limits](scheduling-and-admin.md#market-news-job) for timeouts and concurrency.
 

@@ -7,11 +7,11 @@ import stat
 from contextlib import contextmanager
 from pathlib import Path
 from tempfile import NamedTemporaryFile
-from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, ConfigDict, Field
 
+from main.data_source.news_inputs import TICKER, news_rows, parse_news_file
 from main.llm.security import require_symbol_admin
 from main.utils.path_utils import get_resources_path
 
@@ -27,15 +27,14 @@ ROOT = Path(get_resources_path("symbols"))
 
 
 router = APIRouter(prefix="/admin/job-symbols", dependencies=[Depends(require_symbol_admin)])
-Symbol = Annotated[str, Field(pattern=r"^\^?[A-Z0-9][A-Z0-9.=^-]{0,29}$")]
 
 
 class Edit(BaseModel):
     model_config = ConfigDict(extra="forbid")
     version: str = Field(pattern=r"^[a-f0-9]{64}$")
     original: list[str]
-    symbols: list[Symbol]
-    selected: list[Symbol]
+    symbols: list[str]
+    selected: list[str]
 
 
 def keys(job_type: str):
@@ -57,9 +56,13 @@ def read_file(key: str):
     if not path.is_file() or path.is_symlink():
         raise HTTPException(409, f"{path.name} is missing or unavailable. Reload before saving.")
     data = path.read_bytes()
-    symbols = list(
-        dict.fromkeys(line.strip().upper() for line in data.decode().splitlines() if line.strip())
-    )
+    if key == "news":
+        try:
+            symbols = parse_news_file(data)
+        except ValueError as exc:
+            raise HTTPException(409, f"Invalid entry in {path.name}. {exc}") from exc
+    else:
+        symbols = list(dict.fromkeys(line.strip().upper() for line in data.decode().splitlines() if line.strip()))
     return data, dict(filename=path.name, version=hashlib.sha256(data).hexdigest(), symbols=symbols)
 
 
@@ -85,9 +88,22 @@ def get_job_symbols(job_type: str):
 @router.put("/{job_type}")
 def save_job_symbols(job_type: str, edits: dict[str, Edit]):
     names = keys(job_type)
-    if set(edits) != set(names) or not any(edit.selected for edit in edits.values()):
-        raise HTTPException(400, "Supply the job's symbol lists and select at least one symbol.")
-    for edit in edits.values():
+    # A selection is required only when Spring queues a run. A standalone
+    # save writes the entire list, including entries left unchecked.
+    if set(edits) != set(names):
+        raise HTTPException(400, "Supply the job's symbol lists.")
+    for key, edit in edits.items():
+        # The checked values are also stored by Spring for retries. Require
+        # canonical rows so both sides retain the same keys after a save.
+        if key == "news":
+            try:
+                canonical = news_rows(edit.symbols)
+            except ValueError as exc:
+                raise HTTPException(400, str(exc)) from exc
+            if canonical != edit.symbols:
+                raise HTTPException(400, "Use unique tickers and topics without extra spaces.")
+        elif not all(TICKER.fullmatch(row) for row in edit.symbols):
+            raise HTTPException(400, "Enter a valid ticker.")
         if len(set(edit.symbols)) != len(edit.symbols) or len(set(edit.selected)) != len(edit.selected):
             raise HTTPException(400, "Duplicate symbol in a list.")
         if not set(edit.selected).issubset(edit.symbols):
@@ -96,9 +112,11 @@ def save_job_symbols(job_type: str, edits: dict[str, Edit]):
     with locked_files():
         conflicts = []
         changes = []
+        versions = {}
         for key in names:
             edit = edits[key]
             original, snapshot = read_file(key)
+            versions[key] = snapshot["version"]
             current = snapshot["symbols"]
             if edit.version != snapshot["version"] or edit.original != current:
                 added = sorted(set(current) - set(edit.original))
@@ -114,6 +132,9 @@ def save_job_symbols(job_type: str, edits: dict[str, Edit]):
             elif edit.symbols != current:
                 content = "".join(symbol + "\n" for symbol in edit.symbols).encode()
                 changes.append((ROOT / FILES[key], original, content))
+                # Return this exact revision so the editor can save again
+                # without a second read racing another administrator's edits.
+                versions[key] = hashlib.sha256(content).hexdigest()
         if conflicts:
             raise HTTPException(
                 409,
@@ -129,4 +150,4 @@ def save_job_symbols(job_type: str, edits: dict[str, Edit]):
             for path, original in reversed(written):
                 replace_file(path, original)
             raise
-    return {"saved": True}
+    return {"saved": True, "versions": versions}

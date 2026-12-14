@@ -48,6 +48,7 @@ public class CronService {
 
     private static final Logger logger = LoggerFactory.getLogger(CronService.class);
     private static final int MARKET_NEWS_SUMMARY_SYMBOLS_PER_RECORD = 3;
+    private static final String TOPIC_PREFIX = "topic:";
 
     @Value("${jobs.market-news.parallel-groups:3}")
     private int parallelGroups = 3;
@@ -253,10 +254,10 @@ public class CronService {
         List<String> tracked = selected == null ? marketPulseApiService.getTrackedNewsSymbols() : selected;
         List<String> symbols = tracked.stream()
                 .filter(StringUtils::isNotBlank)
-                .map(symbol -> symbol.strip().toUpperCase(Locale.ROOT))
+                .map(CronService::newsKey)
                 .distinct().sorted().toList();
         if (symbols.isEmpty()) {
-            throw new IllegalStateException("No tracked news symbols");
+            throw new IllegalStateException("No tracked news symbols or topics");
         }
         List<List<String>> groups = new ArrayList<>();
         for (int i = 0; i < symbols.size(); i += MARKET_NEWS_SUMMARY_SYMBOLS_PER_RECORD) {
@@ -344,17 +345,45 @@ public class CronService {
                 plan.noNewsSymbols().add(normalizeSymbol(item));
             }
         }
-        String title = plan.titleBase() + " " + String.join("-", group);
+        String title = plan.titleBase() + " " + group.stream()
+                .map(CronService::newsHeading).map(CronService::titlePart).collect(Collectors.joining("-"));
+        List<String> symbols = group.stream().filter(key -> !key.startsWith(TOPIC_PREFIX)).toList();
+        List<String> topics = group.stream().filter(key -> key.startsWith(TOPIC_PREFIX))
+                .map(key -> key.substring(TOPIC_PREFIX.length())).toList();
         String content = buildMarketNewsSummaryContent(response.getGeneratedAt(), summaries);
         List<String> labels = new ArrayList<>(List.of("MARKET_NEWS_SUMMARY", "MARKET_PULSE", plan.date()));
-        labels.addAll(group);
+        labels.addAll(symbols);
+        Map<String, String> metadata = new LinkedHashMap<>();
+        metadata.put("source", "market_pulse");
+        metadata.put("summary_date", plan.date());
+        metadata.put("symbols", String.join(",", symbols));
+        if (!topics.isEmpty()) {
+            labels.add("NEWS_TOPIC");
+            metadata.put("topics", String.join(",", topics));
+        }
         return recordService.createRecord(new Record(title, admin, content, true), List.of(), List.of(), labels,
-                admin, null, true, Map.of("source", "market_pulse", "summary_date", plan.date(),
-                        "symbols", String.join(",", group)));
+                admin, null, true, metadata);
+    }
+
+    // Keep the typed key in requests and retry plans. A topic named GOLD is
+    // distinct from the ticker GOLD, and the search phrase retains its case.
+    private static String newsKey(String raw) {
+        String key = raw.strip();
+        return key.startsWith(TOPIC_PREFIX) ? key : key.toUpperCase(Locale.ROOT);
+    }
+
+    private static String newsHeading(String key) {
+        return key.startsWith(TOPIC_PREFIX) ? "Topic · " + key.substring(TOPIC_PREFIX.length()) : key;
+    }
+
+    private static String titlePart(String heading) {
+        // Three headings plus the timestamp must fit the 255-character title.
+        return heading.codePointCount(0, heading.length()) <= 70 ? heading
+                : heading.substring(0, heading.offsetByCodePoints(0, 69)) + "…";
     }
 
     private String normalizeSymbol(StockNewsSymbolSummaryResponse item) {
-        return item == null || item.getSymbol() == null ? "" : item.getSymbol().trim().toUpperCase(Locale.ROOT);
+        return item == null || item.getSymbol() == null ? "" : newsKey(item.getSymbol());
     }
 
     private String searchLabels(List<String> labels) {
@@ -373,7 +402,7 @@ public class CronService {
             sb.append("Generated at: ").append(generatedAt).append("\n\n");
         }
         for (StockNewsSymbolSummaryResponse item : summaries) {
-            sb.append("**").append(normalizeSymbol(item)).append("**\n");
+            sb.append("**").append(newsHeading(normalizeSymbol(item))).append("**\n");
             List<StockNewsArticleResponse> articles = item.getArticles() == null ? List.of()
                     : item.getArticles().stream().filter(Objects::nonNull).toList();
             boolean perStory = articles.stream().anyMatch(article -> StringUtils.isNotBlank(article.getNewsSummary()));

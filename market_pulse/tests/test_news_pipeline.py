@@ -1,5 +1,7 @@
 import asyncio
+import json
 from datetime import datetime, timezone
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -138,6 +140,79 @@ class Search:
                 publish_time="just now",
             )
         ]
+
+
+def test_mixed_topics_skip_resolution_and_ticker_feeds(runtime, monkeypatch, caplog):
+    caplog.set_level("INFO", logger="uvicorn.error")
+    resolver = AsyncMock()
+    resolver.resolve.return_value = profile("MSFT")
+    yahoo_calls = []
+    monkeypatch.setattr("main.llm.services.stock_news.feeds.get_symbol_news",
+                        lambda symbol, **kwargs: yahoo_calls.append(symbol) or [])
+    web = Search()
+    runtime.client.script.extend([Turn('{"stories":[{"article_id":1,"summary":"A dated result."}]}')] * 3)
+    registry = build_registry(runtime=runtime, web=web, resolver=resolver)
+    request = searxng_request(symbols=["topic:Gold price", "msft", "topic:黄金价格", "topic:gold price"])
+    result = asyncio.run(registry.run("stock_news", request))
+    resolver.resolve.assert_awaited_once_with("MSFT")
+    assert yahoo_calls == ["MSFT"]
+    assert [s.symbol for s in result.summaries] == ["topic:Gold price", "MSFT", "topic:黄金价格"]
+    assert [s.searched_with for s in result.summaries] == [
+        ["SearXNG"], ["SearXNG", "Yahoo Finance"], ["SearXNG"],
+    ]
+    for phrase in ("Gold price", "黄金价格"):
+        assert web.queries.count((phrase, True)) == 2
+        assert phrase not in caplog.text
+    assert all("topic:" not in query for query, _ in web.queries)
+    payloads = [json.loads(call["messages"][1]["content"]) for call in runtime.client.calls]
+    topics = [p for p in payloads if p["kind"] == "TOPIC"]
+    assert {p["topic"] for p in topics} == {"Gold price", "黄金价格"}
+    assert all("symbol" not in p and "instrument" not in p for p in topics)
+
+
+def test_scheduled_topic_uses_five_distinct_dated_stories_and_enrichment(runtime, monkeypatch):
+    from main.llm.tools.url_reader import ReadPage
+
+    monkeypatch.setattr("main.llm.services.stock_news.service.get_default_news_symbols_from_file",
+                        lambda: ["topic:gold price"])
+    titles = ["Bullion banks raise estimates", "Gold price falls in London", "Indian gold buyers pause",
+              "Central bank buys gold", "Futures climb on rate news", "Miners forecast more demand"]
+    articles = [NewsArticle(title=title, publish_time="just now", link=f"https://example.org/{i}",
+                            summary="Gold news") for i, title in enumerate(titles)]
+    stale = articles[0].model_copy(update={"publish_time": "2020-01-01", "title": "Older gold story"})
+    web, reader, resolver = AsyncMock(), AsyncMock(), AsyncMock()
+    web.search.return_value = [stale, articles[0], *articles]
+    reader.read.return_value = ReadPage(status="ok", media_type="text/html", final_host="example.org",
+                                       text="Bullion banks raise estimates for gold this year.", truncated=False)
+    runtime.client.script.append(Turn(json.dumps({"stories": [
+        {"article_id": i, "summary": f"Gold development {i}."} for i in range(1, 6)
+    ]})))
+    registry = build_registry(runtime=runtime, web=web, reader=reader, resolver=resolver)
+    result = asyncio.run(registry.run("stock_news", searxng_request()))
+    resolver.resolve.assert_not_awaited()
+    web.search.assert_awaited_once_with("gold price", news=True, limit=20, news_range="week")
+    assert reader.read.await_count == 5
+    payload = json.loads(runtime.client.calls[0]["messages"][1]["content"])
+    assert payload["results"][0]["summary"] == reader.read.return_value.text
+    assert payload["results"][1]["summary"] == "Gold news"
+    subject, = result.summaries
+    assert subject.article_count == 5
+    assert [a.link for a in subject.articles] == [a.link for a in articles[:5]]
+    assert all(a.search_sources == ["SearXNG"] for a in subject.articles)
+
+
+def test_topic_no_news_and_failed_search_are_distinct(runtime):
+    web = AsyncMock()
+    web.search.return_value = []
+    registry = build_registry(runtime=runtime, web=web)
+    request = searxng_request(symbols=["topic:سعر الذهب"])
+    subject, = asyncio.run(registry.run("stock_news", request)).summaries
+    assert subject.article_count == 0 and "No verified news" in subject.summary
+    assert subject.searched_with == ["SearXNG"] and not subject.unavailable_searches
+    web.search.side_effect = SearchUnavailable("offline")
+    with pytest.raises(SearchUnavailable):
+        asyncio.run(registry.run("stock_news", request))
+    assert not runtime.client.calls
 
 
 def test_mixed_batch_preserves_order_and_evidence(runtime):
@@ -347,7 +422,7 @@ def test_model_cannot_fill_a_daily_brief_with_background(runtime, summary, ids):
     assert item.articles == [] and item.article_count == 0
 
 
-def test_daily_search_filters_undated_and_older_news_even_on_supplemental_search(runtime):
+def test_dated_second_pass_precedes_undated_searxng_hit(runtime):
     import json
 
     from main.llm.runtime.contracts import Context
@@ -362,10 +437,10 @@ def test_daily_search_filters_undated_and_older_news_even_on_supplemental_search
             if news_range == "week":
                 return [
                     NewsArticle(title="Microsoft company profile", publish_time="10 minutes ago"),
-                    NewsArticle(title="Microsoft announced dividends"),
+                    NewsArticle(title="Microsoft announced dividends", link="https://example.test/dividends"),
                 ]
             return [
-                NewsArticle(title="Microsoft issued bonds", publish_time="1 day ago"),
+                NewsArticle(title="Microsoft issued bonds", publish_time="1 day ago", link="https://example.test/old"),
                 NewsArticle(
                     title="Microsoft released a patch",
                     link="https://example.test/patch",
@@ -379,12 +454,121 @@ def test_daily_search_filters_undated_and_older_news_even_on_supplemental_search
     runtime.client.script.append(
         Turn('{"stories":[{"article_id":1,"summary":"Microsoft released a patch."}]}')
     )
-    response = asyncio.run(service.run(searxng_request(symbols=["MSFT"]), context))
+    response = asyncio.run(service.run(searxng_request(symbols=["MSFT"], max_news_per_symbol=1), context))
     assert feed.calls == [("Microsoft", "week"), ("Microsoft news", None)]
     payload = json.loads(runtime.client.calls[0]["messages"][1]["content"])
     assert payload["today"] == "2026-12-12"
     assert [r["title"] for r in payload["results"]] == ["Microsoft released a patch"]
     assert response.summaries[0].articles[0].link == "https://example.test/patch"
+
+
+def test_symbol_prefers_yahoo_then_dated_and_undated_web_results(runtime, monkeypatch):
+    from main.llm.runtime.contracts import Context
+
+    base = "https://example.test/"
+    monkeypatch.setattr("main.llm.services.stock_news.feeds.get_symbol_news", lambda *args, **kwargs: [
+        dict(title="Microsoft increases dividends", link=base + "income", publish_time="4 hours ago"),
+        dict(title="Microsoft acquires a studio", link=base + "studio", publish_time="5 hours ago"),
+        dict(title="Microsoft reports earnings", link=base + "missing"),
+    ])
+    web = AsyncMock()
+    web.search.return_value = [
+        NewsArticle(title="Microsoft launches a new console", link=base + "console"),
+        NewsArticle(title="Microsoft increases dividends", link=base + "income?utm_source=x", publish_time="just now"),
+        NewsArticle(title="Microsoft issues bonds", link=base + "bonds", publish_time="1 minute ago"),
+        NewsArticle(title="Microsoft opens another office", link=base + "office"),
+    ]
+    service = build_registry(
+        runtime=runtime, web=web, resolver=ProfileResolver(web, fetch=profile)
+    ).services["stock_news"]
+    context = Context(now=datetime.fromisoformat("2026-12-14T16:00:00-05:00"))
+    runtime.client.script.append(Turn(json.dumps({"stories": [
+        {"article_id": i, "summary": f"Development {i}."} for i in (4, 3, 1, 2)
+    ]})))
+    request = searxng_request(symbols=["MSFT"], max_news_per_symbol=4)
+    result = asyncio.run(service.run(request, context))
+    articles = result.summaries[0].articles
+    assert [a.link for a in articles] == [base + key for key in ("income", "studio", "bonds", "console")]
+    assert articles[0].search_sources == ["SearXNG", "Yahoo Finance"]
+    assert articles[0].publish_time == "2026-12-14T12:00:00-05:00"
+    assert articles[-1].publish_time is None
+    evidence = json.loads(runtime.client.calls[0]["messages"][1]["content"])["results"]
+    assert [row["title"] for row in evidence] == [a.title for a in articles]
+    assert evidence[-1]["publish_time"] is None
+
+
+def test_topic_missing_dates_respect_known_dates_and_historical_retries(runtime):
+    from main.llm.runtime.contracts import Context
+
+    base = "https://example.test/"
+    missing = NewsArticle(title="Oil prices rebound", link=base + "rebound")
+    stale = NewsArticle(title="Refinery demand falls", link=base + "demand")
+    old = stale.model_copy(update={"link": stale.link + "?utm_source=a", "publish_time": "2 days ago"})
+    future = NewsArticle(title="Oil fields reopen", link=base + "future", publish_time="2026-12-15")
+    older = NewsArticle(title="Pipeline suspended", link=base + "pipeline", publish_time="3 weeks ago")
+    web = AsyncMock()
+    web.search.side_effect = [[missing, stale], [missing, old, future, older]] * 2
+    service = build_registry(runtime=runtime, web=web).services["stock_news"]
+    context = Context(now=datetime.fromisoformat("2026-12-14T16:00:00-05:00"))
+    request = searxng_request(symbols=["topic:Crude Oil"])
+    runtime.client.script.append(Turn('{"stories":[{"article_id":1,"summary":"Oil prices rebounded."}]}'))
+    result = asyncio.run(service.run(request, context))
+    article, = result.summaries[0].articles
+    assert article.link == missing.link and article.publish_time is None
+    prompt, payload = runtime.client.calls[0]["messages"]
+    assert "publish_time is null" in prompt["content"]
+    row, = json.loads(payload["content"])["results"]
+    assert row["title"] == missing.title and row["publish_time"] is None
+    retry = searxng_request(symbols=request.symbols, reporting_date="2026-12-13")
+    assert not asyncio.run(service.run(retry, context)).summaries[0].articles
+    assert len(runtime.client.calls) == 1
+
+
+def test_combined_search_keeps_yahoo_slots_and_prefers_dated_supplements_to_undated_hits():
+    from main.llm.schemas import SummarizedArticle
+    from main.llm.services.stock_news.retrieval import merge_stories
+
+    def story(key, source, stamp="2026-12-14"):
+        return SummarizedArticle(title=key, link="https://example.test/" + key, news_summary=key,
+                                 publish_time=stamp, search_sources=[source])
+
+    first = story("Dividend", "Yahoo Finance")
+    second = story("Bonds", "Yahoo Finance")
+    undated = story("Acquisition", "SearXNG", None)
+    extra = story("Plant", "OpenAI Web Search")
+    assert merge_stories([first, second, undated], [extra], 2, CONFIG) == [first, second]
+    assert merge_stories([first, second, undated], [extra], 3, CONFIG) == [first, second, extra]
+
+
+def test_reader_dates_undated_hits_without_losing_links_or_fallback_snippets(runtime):
+    from main.llm.runtime.contracts import Context
+    from main.llm.tools.url_reader import ReadPage
+
+    web, reader = AsyncMock(), AsyncMock()
+    web.search.return_value = [
+        NewsArticle(title=title, link="https://example.test/" + key, summary="Gold update")
+        for key, title in [("old", "Gold demand falls"), ("now", "Gold futures rise"), ("unknown", "Gold exports jump")]
+    ]
+
+    async def read(url):
+        if url.endswith("unknown"):
+            raise TimeoutError
+        current = url.endswith("now")
+        return ReadPage(status="ok", final_host="example.test", media_type="text/html", truncated=False,
+                        text="Gold futures rise on new figures." if current else "Gold demand falls sharply.",
+                        published_at="2026-12-14" if current else "2026-12-13")
+
+    reader.read.side_effect = read
+    service = build_registry(runtime=runtime, web=web, reader=reader).services["stock_news"]
+    context = Context(now=datetime.fromisoformat("2026-12-14T16:00:00-05:00"))
+    runtime.client.script.append(Turn('{"stories":[{"article_id":1,"summary":"Futures rose."},'
+                                      '{"article_id":2,"summary":"Exports jumped."}]}'))
+    result = asyncio.run(service.run(searxng_request(symbols=["topic:Gold Price"]), context))
+    dated, missing = result.summaries[0].articles
+    assert dated.link.endswith("/now") and dated.publish_time == "2026-12-14"
+    assert missing.link.endswith("/unknown") and missing.publish_time is None
+    rows = json.loads(runtime.client.calls[0]["messages"][1]["content"])["results"]
+    assert [row["summary"] for row in rows] == ["Gold futures rise on new figures.", "Gold update"]
 
 
 def test_numeric_source_markers_stay_out_of_the_paragraph():

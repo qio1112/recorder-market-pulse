@@ -81,6 +81,59 @@ class JobSymbolTests {
     }
 
     @Test
+    void saveOnlyReturnsNewVersionWithoutCreatingAnExecution() throws Exception {
+        config.setJobType(JobType.MARKET_NEWS_SUMMARY_RECORD);
+        String body = """
+                {"news":{"version":"abc","original":["GOLD","AMD"],
+                  "symbols":["topic:GOLD","topic:黄金价格"],"selected":[]}}
+                """;
+        pulse.expect(requestTo("http://pulse/admin/job-symbols/MARKET_NEWS_SUMMARY_RECORD"))
+                .andExpect(method(HttpMethod.PUT))
+                .andExpect(header("Authorization", "Bearer test-token"))
+                .andExpect(org.springframework.test.web.client.match.MockRestRequestMatchers.content().json(body))
+                .andRespond(withSuccess("{\"saved\":true,\"versions\":{\"news\":\"def\"}}", MediaType.APPLICATION_JSON));
+        mvc.perform(put(EDIT).contentType(MediaType.APPLICATION_JSON).content(body))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.versions.news").value("def"));
+        mvc.perform(post(EDIT + "/run").contentType(MediaType.APPLICATION_JSON).content(body))
+                .andExpect(status().isBadRequest());
+        verifyNoInteractions(repo, scheduler);
+        pulse.verify();
+    }
+
+    @Test
+    void saveOnlyPassesThroughOptionFileConflicts() throws Exception {
+        pulse.expect(requestTo(PULSE)).andExpect(method(HttpMethod.PUT))
+                .andRespond(withStatus(HttpStatus.CONFLICT).contentType(MediaType.APPLICATION_JSON)
+                        .body("{\"detail\":\"added TSLA\"}"));
+        mvc.perform(put(EDIT).contentType(MediaType.APPLICATION_JSON).content(BODY))
+                .andExpect(status().isConflict()).andExpect(jsonPath("$.detail").value("added TSLA"));
+        verifyNoInteractions(repo, scheduler);
+        pulse.verify();
+    }
+
+    @Test
+    void manualNewsSelectionCarriesOnlyCheckedTypedKeys() throws Exception {
+        config.setJobType(JobType.MARKET_NEWS_SUMMARY_RECORD);
+        String body = """
+                {"news":{"version":"abc","original":["MSFT"],
+                  "symbols":["MSFT","topic:Gold price","topic:黄金价格"],
+                  "selected":["MSFT","topic:黄金价格"]}}
+                """;
+        pulse.expect(requestTo("http://pulse/admin/job-symbols/MARKET_NEWS_SUMMARY_RECORD"))
+                .andExpect(method(HttpMethod.PUT))
+                .andExpect(org.springframework.test.web.client.match.MockRestRequestMatchers.content().json(body))
+                .andRespond(withSuccess());
+        mvc.perform(post(EDIT + "/run").contentType(MediaType.APPLICATION_JSON).content(body))
+                .andExpect(status().isAccepted());
+        var execution = ArgumentCaptor.forClass(JobExecution.class);
+        verify(repo).save(execution.capture());
+        var params = new ObjectMapper().readTree(execution.getValue().getParametersJson());
+        assertEquals("[\"MSFT\",\"topic:黄金价格\"]", params.at("/runSymbols/news").toString());
+        verify(scheduler).runExecutionAfterCommit(55L);
+        pulse.verify();
+    }
+
+    @Test
     void savesTheListAndQueuesOnlyTheCheckedSymbols() throws Exception {
         pulse.expect(requestTo(PULSE)).andExpect(method(HttpMethod.GET))
                 .andExpect(header("Authorization", "Bearer test-token"))
@@ -116,9 +169,11 @@ class JobSymbolTests {
     void nonAdminAndUnrelatedJobsCannotEdit() throws Exception {
         when(admin.isAdmin()).thenReturn(false);
         mvc.perform(get(EDIT)).andExpect(status().isForbidden());
+        mvc.perform(put(EDIT).contentType(MediaType.APPLICATION_JSON).content(BODY)).andExpect(status().isForbidden());
         mvc.perform(post(EDIT+"/run").contentType(MediaType.APPLICATION_JSON).content(BODY)).andExpect(status().isForbidden());
         when(admin.isAdmin()).thenReturn(true);
         config.setJobType(JobType.SERVER_STATUS_EMAIL);
+        mvc.perform(put(EDIT).contentType(MediaType.APPLICATION_JSON).content(BODY)).andExpect(status().isBadRequest());
         mvc.perform(post(EDIT+"/run").contentType(MediaType.APPLICATION_JSON).content(BODY)).andExpect(status().isBadRequest());
         verifyNoInteractions(scheduler, repo);
     }

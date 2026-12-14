@@ -5,7 +5,9 @@ from __future__ import annotations
 from datetime import date, datetime
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+
+from main.data_source.news_inputs import news_rows
 
 
 class ApiModel(BaseModel):
@@ -137,6 +139,11 @@ class StockNewsRequest(RoutedRequest):
     reporting_date: date | None = None
     max_news_per_symbol: int = Field(default=5, ge=1, le=20)
     max_workers: int = Field(default=4, ge=1, le=4)
+
+    @field_validator("symbols")
+    @classmethod
+    def normalize_inputs(cls, rows):
+        return news_rows(rows) if rows else rows
 
 
 class StockNewsResponse(ApiModel):

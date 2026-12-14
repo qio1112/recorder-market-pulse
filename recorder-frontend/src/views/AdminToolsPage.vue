@@ -1137,11 +1137,12 @@ export default {
   border: 1px solid #bcccdc;
   border-radius: 4px;
   padding: 0.4rem;
-  font: inherit;
+  font-family: inherit;
 }
 
 .job-form textarea {
   font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: inherit;
 }
 
 .checkbox-row {

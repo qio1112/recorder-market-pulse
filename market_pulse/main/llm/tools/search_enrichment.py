@@ -131,6 +131,7 @@ class SearchEnrichmentService:
         seconds: float,
         url_for: Callable[[NewsArticle], str | None] = lambda a: a.link,
         accept: Callable[[ReadPage], bool] | None = None,
+        matched_dates: dict[str, str] | None = None,
     ) -> list[NewsArticle]:
         started = monotonic()
         timeout = min(seconds, batch.deadline - started)
@@ -176,6 +177,10 @@ class SearchEnrichmentService:
                     reasons["no_page"] += 1
                     continue
                 reason = _rejection_reason(article, page, url)
+                # A matching page can date an undated news hit, even when
+                # that date rules the excerpt out of the requested report.
+                if not reason and matched_dates is not None and article.publish_time is None and page.published_at:
+                    matched_dates[article.link] = page.published_at
                 if not reason and accept is not None and not accept(page):
                     reason = "context_mismatch"
                 if reason:

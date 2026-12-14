@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any
 
 import yfinance as yf
 
-from main.data_source.data_source import get_symbols_from_file
+from main.data_source.news_inputs import parse_news_file
 from main.utils.logger_utils import setup_logging
 from main.utils.path_utils import get_resources_path
 
@@ -74,4 +75,4 @@ def get_symbol_news(symbol: str, max_news: int = 5) -> list[dict[str, Any]]:
 
 
 def get_default_news_symbols_from_file() -> list[str]:
-    return get_symbols_from_file(get_resources_path("symbols", "news_symbols.txt"))
+    return parse_news_file(Path(get_resources_path("symbols", "news_symbols.txt")).read_bytes())

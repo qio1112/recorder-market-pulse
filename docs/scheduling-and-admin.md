@@ -29,7 +29,11 @@ Executions that remain `QUEUED`/`RUNNING` beyond their configured maximum runtim
 
 ## Manual data updates
 
-In Admin Tools, **Run** opens the symbol editor for data updates. All symbols start checked. Unchecking excludes a symbol from this execution only. **Delete** stages removal from the shared file, and adding a symbol selects it immediately. **Reset** restores the list and selections from when the page loaded. **Save and Run** persists additions and deletions and starts the job with the checked symbols. At least one symbol must be selected across the job.
+In Admin Tools, **Run** opens the list editor for data updates. All entries start checked. Checkboxes control the next manual run. Adding a row checks it, and **Delete** stages its removal. Edits stay in the browser until you choose a save action.
+
+- **Save Without Run** writes the complete lists, including unchecked entries, and keeps the editor open with the same checks. It works with no entries selected and creates no job execution.
+- **Save and Run** writes the same lists and starts the job for checked entries. Select at least one entry across the job.
+- **Reset** discards unsaved edits, restores the most recently saved lists and checks all entries.
 
 | Job | Editable files under `market_pulse/resources/symbols` |
 | --- | --- |
@@ -38,6 +42,23 @@ In Admin Tools, **Run** opens the symbol editor for data updates. All symbols st
 | Market news summary | `news_symbols.txt` |
 | Combine expired option Parquet files | `option_symbols.txt` for manual runs |
 | Standalone stock daily history, if configured | `symbols.txt` |
+
+### News symbols and topics
+
+On **Update market news summary**, each row has its own **Symbol** or **Topic** selector and text field. Edit either directly or use **+ Add row** to create a new entry. A new row defaults to **Symbol**. For **Topic**, enter only the phrase. Changing the text or type preserves that row's checkbox. Scheduled runs use the full saved list. Topics are sent to public search providers and appear in public records.
+
+The UTF-8 file `news_symbols.txt` stores one entry per line. Existing ticker rows stay unchanged. The editor adds `topic:` only to topic rows.
+
+```text
+MSFT
+SPY
+topic:gold price
+topic:黄金价格
+```
+
+Use up to 300 characters of letters, decimal digits and spaces in any language. Combining marks in words are supported. Punctuation, tabs and line breaks are rejected. Repeated spaces collapse to one. Topic spelling is preserved and duplicates are compared without regard to case. A ticker and a topic can share a name. Other job editors continue to accept only tickers.
+
+### Other manual runs
 
 For an after-close run, clearing all checks in one list skips that step. Manual Parquet runs process only selected folders that exist. The scheduled Parquet job still scans all stored option folders. Deleting a ticker from a list leaves its historical data intact.
 
@@ -105,13 +126,15 @@ The existing admin stock email includes the saved score and period or the index 
 | News inference | `STOCK_NEWS_MAX_CONCURRENT_GENERATIONS` defaults to 2 per process, range 1–4 |
 | Local news model | At least 300 seconds of client timeout per call. Larger configured values take precedence. |
 
-The record size is three symbols regardless of worker count. A local LM Studio server with a single inference slot can use `STOCK_NEWS_MAX_CONCURRENT_GENERATIONS=1` while retrieval continues in parallel.
+A record groups up to three inputs, mixing tickers and topics. Each input gets up to five stories by default. A local LM Studio server with a single inference slot can use `STOCK_NEWS_MAX_CONCURRENT_GENERATIONS=1` while retrieval continues in parallel.
 
-Spring saves each completed group independently. In the admin page's raw execution JSON, `details.createdRecordIds` lists saved records. Three sorted arrays show the outcome for individual symbols.
+Ticker summaries prefer Yahoo Finance. Both tickers and topics can use undated SearXNG stories when fewer dated results qualify for today's report. A story may appear again on a later day. Retries covering a previous day require a matching publication date.
 
-- `noNewsSymbols` lists verified instruments with zero daily stories and no reported rate limit.
-- `rateLimitedSymbols` lists symbols affected by upstream throttling, including symbols with surviving stories. A rate limit alone does not fail the job. If there are no usable stories, the record shows an incomplete-coverage notice.
-- `failedSymbols` lists all symbols in groups with no saved record, including unfinished groups. This can overlap either list if the record save failed.
+Spring saves each completed group independently. In the admin page's raw execution JSON, `details.createdRecordIds` lists saved records. The following arrays use the original row keys, including the `topic:` prefix for topics.
+
+- `noNewsSymbols` lists verified instruments and topics with zero daily stories and no reported rate limit.
+- `rateLimitedSymbols` lists inputs affected by upstream throttling, including those with surviving stories. A rate limit alone does not fail the job. If there are no usable stories, the record shows an incomplete-coverage notice.
+- `failedSymbols` lists all inputs in groups with no saved record, including unfinished groups. This can overlap either list if the record save failed.
 
 For HTTP failures, `failureReasons` identifies blocked groups and distinguishes insufficient budget from unavailable search or generation. Failed attempts also include `failedGroups`, `unfinishedGroups` and the original `newsPlan`. A retry retains no-news and rate-limit results from saved groups and refreshes the lists for groups it processes again. Automatic retries reuse the reporting date and skip completed groups. A separate manual run creates a fresh plan. The coordinator stops accepting results at its deadline, so late HTTP responses cannot create additional records.
 
@@ -128,7 +151,7 @@ Open **Admin Tools → LLM model settings** above Other Jobs. Save settings appl
 
 For **Daily market news**, select **SearXNG + Yahoo Finance** or **SearXNG + Yahoo Finance + OpenAI**. SearXNG and Yahoo Finance share the selected summary model and fallback. To keep news free of OpenAI charges, use the first option with a local model and **Off** or **Auto**. Auto uses only local models for news. An explicit OpenAI summary model or fallback can incur token charges.
 
-Combined mode adds a search with GPT-6 Luna or GPT-6.2 Sol for every verified symbol within budget. It requires `OPENAI_API_KEY` in Market Pulse and sends the public instrument details, date and previously selected headlines. Up to two hosted searches per symbol per attempt can incur charges. Retrying an unsaved group can incur additional charges. The service merges distinct stories within the same article limit. Each story lists its search sources below the article link. Provider availability remains in the Market Pulse response. If one provider fails or the supplemental budget runs out, a successful result from the other provider can still be saved.
+Combined mode adds a search with GPT-6 Luna or GPT-6.2 Sol for every verified symbol or direct topic within budget. A topic skips Yahoo Finance and gets at most one supplemental search per attempt. Combined mode requires `OPENAI_API_KEY` in Market Pulse and sends the public instrument details or topic, date and previously selected headlines. Up to two hosted searches per symbol per attempt can incur charges. Retrying an unsaved group can incur additional charges. The service merges distinct stories within the same article limit. Each story lists its search sources below the article link. Provider availability remains in the Market Pulse response. If one provider fails or the supplemental budget runs out, a successful result from the other provider can still be saved.
 
 Existing SearXNG settings keep their summary choices. Spring interprets saved OpenAI-only preferences and queued retries as combined mode, keeping the paid model for supplemental searches and using local summaries with fallback off for SearXNG and Yahoo Finance.
 

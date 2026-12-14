@@ -1,5 +1,7 @@
 import asyncio
+from datetime import datetime
 from types import SimpleNamespace
+from zoneinfo import ZoneInfo
 
 import anyio
 import httpx
@@ -7,6 +9,9 @@ import pytest
 from mcp.server.fastmcp import FastMCP
 from mcp.types import CallToolResult, TextContent
 
+from main.data_source.news_inputs import Topic
+from main.llm.services.stock_news.config import CONFIG
+from main.llm.services.stock_news.feeds import searxng_news
 from main.llm.tools.web_search import (
     SearchDegraded,
     SearchUnavailable,
@@ -224,3 +229,31 @@ def test_bing_news_metadata_supplies_publication_age_and_publisher():
     assert first.engines == ["Bing News", "DuckDuckGo News"]
     assert not second.engines
     assert second.publish_time == "2026-04-01"
+
+
+def test_topic_recovers_brave_pubdate_when_week_search_degrades():
+    now = datetime(2026, 12, 14, 16, 7, tzinfo=ZoneInfo("America/New_York"))
+    rows = [
+        {"title": "Gold price rises", "url": "https://example.test/today", "pubdate": "7 hours ago"},
+        {"title": "Earlier close", "url": "https://example.test/old", "pubdate": "19 hours ago"},
+        {"title": "Undated report", "url": "https://example.test/unknown", "pubdate": ""},
+        {"title": "Dated report", "url": "https://example.test/dated",
+         "publishedDate": "2026-12-13T17:00:00Z", "pubdate": "1 hour ago"},
+    ]
+    result = CallToolResult(content=[], structuredContent={"results": [
+        {"engine": "brave.news", "publishedDate": None, "metadata": "", **row} for row in rows
+    ]})
+
+    async def search(query, window):
+        assert query == "Gold Price"
+        if window == "week":
+            raise SearchDegraded("No results with failed engines")
+        return articles_from_result(result, 10)
+
+    feed = asyncio.run(searxng_news(search, Topic("Gold Price"), now, now.date(), 5, CONFIG, "test"))
+    article, undated = feed.articles
+    assert article.link == "https://example.test/today"
+    assert article.publish_time == "2026-12-14T09:07:00-05:00"
+    assert article.engines == ["Brave News"]
+    assert undated.link == "https://example.test/unknown"
+    assert undated.publish_time is None

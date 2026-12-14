@@ -1,5 +1,6 @@
 package com.yipeng.recorder.service;
 
+import com.fasterxml.jackson.databind.JsonNode;
 import com.yipeng.recorder.exception.ForbiddenException;
 import com.yipeng.recorder.exception.InvalidRequestException;
 import com.yipeng.recorder.job.BuiltInJobDefinitions;
@@ -146,6 +147,10 @@ public class AdminJobService {
         return Map.of("jobType", jobType, "files", marketPulse.getJobSymbols(jobType, admin));
     }
 
+    public JsonNode saveJobSymbols(Long id, User admin, Map<String, JobSymbolEdit> edits) {
+        return marketPulse.saveJobSymbols(symbolJob(id).getJobType(), edits, admin);
+    }
+
     @Transactional
     public JobExecution saveAndRun(Long id, User admin, Map<String, JobSymbolEdit> edits) {
         ScheduledJobConfig config = symbolJob(id);
@@ -156,6 +161,9 @@ public class AdminJobService {
             }
             selected.put(key, edit.selected());
         });
+        if (selected.values().stream().allMatch(List::isEmpty)) {
+            throw new InvalidRequestException("Select at least one entry to run this job.");
+        }
         // Reserve the run first. A stale file or invalid selection rolls this transaction back.
         JobExecution execution = jobExecutionService.queueSymbolRun(config, admin, selected);
         if (execution.getStatus() == JobStatus.QUEUED) {

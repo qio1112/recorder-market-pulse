@@ -81,7 +81,7 @@ When extending the response contract, update both `normalizeStoredMessage` and `
 - manually triggered maintenance jobs;
 - execution details and failure results.
 
-Data update buttons open `AdminJobSymbolsPage.vue` at `/tools/admin/jobs/:id/symbols`. The page keeps the saved list separate from the run selection and returns to the execution history after a successful submission. A conflict leaves the draft visible until the admin reloads. See [manual data updates](scheduling-and-admin.md#manual-data-updates).
+Data update buttons open `AdminJobSymbolsPage.vue` at `/tools/admin/jobs/:id/symbols`. Each market news row has a type selector and text field for [symbols and topics](scheduling-and-admin.md#news-symbols-and-topics). Other jobs accept only tickers. Edits are local until the admin saves. **Save Without Run** keeps the editor open, refreshes file versions and preserves the current checkboxes. **Save and Run** returns to execution history after the job is queued. A conflict leaves the draft visible until the admin reloads. See [manual data updates](scheduling-and-admin.md#manual-data-updates).
 
 The page must use the execution status supplied by the backend. A successfully executed check can still be `FAILED` when its details report stale/missing data; the frontend should not reinterpret that as success.
 

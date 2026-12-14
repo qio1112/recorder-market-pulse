@@ -12,7 +12,9 @@ docker compose --profile reader build url-reader
 docker build --target test --progress plain ./url_reader
 ```
 
-The equivalent selective image build is `./build.sh --build 4 --run-docker-compose false`. The test stage runs pytest offline after installing dependencies. The runtime image excludes the tests and pytest.
+`./build.sh --docker-push` builds and pushes the backend, Market Pulse and `yipeng6257/recorder-url-reader:${RECORDER_VERSION}` by default. The reader and proxy use the same image, so it is pushed once. The `reader` profile controls startup independently of the build selection.
+
+For a reader-only build, run `./build.sh --build 4 --run-docker-compose false`. Add `--docker-push` to publish it. A server using the published image can run `docker compose --profile reader pull url-reader` before starting the reader and proxy. The test stage runs pytest offline after installing dependencies. The runtime image excludes the tests and pytest.
 
 ### Start with approved domains
 

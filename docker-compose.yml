@@ -1,6 +1,6 @@
 x-reader: &reader
   profiles: ["reader"]
-  image: recorder-url-reader:${RECORDER_VERSION:?Set RECORDER_VERSION in .env}
+  image: yipeng6257/recorder-url-reader:${RECORDER_VERSION:?Set RECORDER_VERSION in .env}
   restart: unless-stopped
   user: "10001:10001"
   read_only: true
