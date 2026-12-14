@@ -33,6 +33,10 @@ Use the request context when creating sessions so calls respect saved model pref
 
 Chat streams partial text and tool status through the optional async event callback. Use the final response for saved history. Chat requests citations in the prompt and preserves replies regardless of citation formatting. See [transport and usage](../docs/market-pulse.md#transport-and-usage) and [admin settings](../docs/scheduling-and-admin.md#llm-model-settings-and-cost).
 
+## Optional public page excerpts
+
+See the [URL reader guide](../url_reader/README.md) for the opt-in Compose profile, host policy and rollback. Chat and stock news share `tools/search_enrichment.py`. It replaces eligible SearXNG snippets with up to 1,200 characters of cleaned text for model input. Failed reads keep their original results. The MCP reader has no LLM credentials. Excerpts go to the model selected for the calling workflow.
+
 ## News processing
 
 Spring reads the tracked list through `GET /news/symbols` and submits separate `POST /news/stock-summary` requests with up to three symbols and a shared `reporting_date`. The aggregate API can omit both fields. SearXNG and Yahoo Finance search each verified symbol in parallel and share a local summary model by default. Rate-limited symbols keep available articles and remain in their group. Combined mode adds OpenAI Web Search with Luna or Sol and merges the results. Each article pairs `news_summary` with its original `link` and `search_sources`. See [news processing](../docs/market-pulse.md#stock-news) for routing, validation and budget behavior.

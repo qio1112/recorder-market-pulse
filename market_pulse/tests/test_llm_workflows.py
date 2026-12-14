@@ -461,3 +461,91 @@ def test_one_private_lookup_even_with_parallel_model_calls(runtime):
     assert len(records.calls) == len(response.tool_usages) == 1
     messages = runtime.client.calls[-1]["messages"]
     assert messages[-1]["tool_call_id"] == "second" and "limit" in messages[-1]["content"]
+
+
+@pytest.mark.parametrize("stream", [True, False])
+@pytest.mark.parametrize("available", [True, False])
+def test_chat_enrichment_stays_inside_public_tool_before_private_search(runtime, stream, available):
+    from unittest.mock import AsyncMock
+
+    from main.llm.tools.url_reader import ReadPage
+
+    records = Records()
+    reader = AsyncMock()
+    excerpt = "Apple announced a 15% dividend increase after its annual meeting."
+
+    async def read(url):
+        assert not records.calls
+        if not available:
+            raise ConnectionError("offline")
+        return ReadPage(
+            status="ok", text=excerpt, media_type="text/html", final_host="example.com",
+            truncated=False,
+        )
+
+    events = []
+
+    async def emit(event):
+        events.append(event)
+
+    complete = runtime.client.complete
+
+    async def with_stream(*args, emit=None):
+        return await complete(*args)
+
+    runtime.client.complete = with_stream
+    runtime.client.script.extend([
+        call(SEARCH_TOOL_NAME, query="Apple news"),
+        call("search_records", queries=["Apple"]), Turn("See [48]."),
+    ])
+    reader.read.side_effect = read
+    registry = build_registry(records=records, runtime=runtime, web=Web(), reader=reader)
+    request = ChatRequest(messages=[dict(role="user", content="Compare my Apple trades with Apple news")])
+    result = asyncio.run(registry.run("chat", request, ADMIN, emit=emit if stream else None))
+    reader.read.assert_awaited_once_with("https://example.com/news")
+    assert result.record_ids == ["48"] and len(records.calls) == 1
+    assert len(runtime.client.calls) == 3 and len(result.tool_usages) == 2
+    hit = json.loads(runtime.client.calls[1]["messages"][-1]["content"])["articles"][0]
+    assert hit["summary"] == (excerpt if available else "")
+    assert hit["link"] == "https://example.com/news"
+    assert [e["name"] for e in events] == ([SEARCH_TOOL_NAME, "search_records"] if stream else [])
+
+
+def test_chat_uses_original_snippets_when_excerpts_exceed_input_budget(runtime):
+    from unittest.mock import AsyncMock
+
+    from main.llm.tools.url_reader import ReadPage
+
+    reader = AsyncMock()
+    reader.read.return_value = ReadPage(
+        status="ok", text="Apple earnings " * 80, media_type="text/html",
+        final_host="example.com", truncated=True,
+    )
+    web = Web()
+    web.search = AsyncMock(return_value=[
+        NewsArticle(title="Apple earnings", link="https://example.com/news", summary="Short snippet")
+    ])
+    runtime.client.script.extend([call(SEARCH_TOOL_NAME, query="Apple earnings"), Turn("Answer")])
+    registry = build_registry(runtime=runtime, web=web, reader=reader)
+    request = ChatRequest(messages=[dict(role="user", content="Apple news " + "x" * 96000)])
+    response = asyncio.run(registry.run("chat", request, ADMIN))
+    assert response.reply == "Answer" and len(runtime.client.calls) == 2
+    hit = json.loads(runtime.client.calls[1]["messages"][-1]["content"])["articles"][0]
+    assert hit["summary"] == "Short snippet" and reader.read.await_count == 1
+
+
+def test_long_raw_snippets_do_not_break_previously_supported_conversations(runtime):
+    from unittest.mock import AsyncMock
+
+    # All ten original 800-character snippets fit. Ten 1,200-character
+    # snippets plus the user's long history exceed the 100k service ceiling.
+    web = Web()
+    web.search = AsyncMock(return_value=[
+        NewsArticle(title="Apple earnings", link=f"https://example.com/{i}", summary="x" * 1200)
+        for i in range(10)
+    ])
+    runtime.client.script.extend([call(SEARCH_TOOL_NAME, query="Apple earnings"), Turn("Answer")])
+    response = chat(runtime, "Apple news " + "x" * 87000, web=web)
+    assert response.reply == "Answer"
+    hits = json.loads(runtime.client.calls[1]["messages"][-1]["content"])["articles"]
+    assert len(hits) == 10 and all(hit["summary"] == "x" * 800 for hit in hits)

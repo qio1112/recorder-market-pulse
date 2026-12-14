@@ -72,4 +72,4 @@ ENV/
 /.metals/
 
 # Temporary Market Pulse migration checklist
-/docs/*.tasks.md
+/docs/pending/*.tasks.md

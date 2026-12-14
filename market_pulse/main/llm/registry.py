@@ -1,6 +1,7 @@
 """Composition root for reusable services. Each run receives a fresh request context."""
 
 import asyncio
+import os
 from time import monotonic
 
 from main.data_source.instrument_profile import ProfileResolver
@@ -17,6 +18,8 @@ from .services.chat_record import ChatRecordService
 from .services.health import HealthService
 from .services.record_labels import RecordLabelsService
 from .services.stock_news import StockNewsService
+from .tools.search_enrichment import SearchEnrichmentService
+from .tools.url_reader import UrlReaderMcpClient
 from .tools.web_search import SearxngMcpSearch
 
 
@@ -48,16 +51,20 @@ class Registry:
         await self.runtime.client.close()
 
 
-def build_registry(records=None, *, runtime=None, web=None, resolver=None):
+def build_registry(records=None, *, runtime=None, web=None, resolver=None, reader=None):
     runtime = runtime or Runtime(OpenAIClient(), load_provider_configs(), UsageStore())
     web = web or SearxngMcpSearch()
+    if reader is None and os.getenv("SEARXNG_ENRICHMENT_ENABLED", "").lower() in {"1", "true", "yes"}:
+        reader = UrlReaderMcpClient()
+    # The reader opens a scoped MCP connection only for eligible public hits.
+    enrichment = SearchEnrichmentService(reader) if reader is not None else None
     return Registry(
         runtime,
         [
-            ChatService(runtime, web, records),
+            ChatService(runtime, web, records, enrichment),
             RecordLabelsService(runtime),
             ChatRecordService(runtime),
             HealthService(runtime),
-            StockNewsService(runtime, web, resolver or ProfileResolver(web)),
+            StockNewsService(runtime, web, resolver or ProfileResolver(web), enrichment),
         ],
     )

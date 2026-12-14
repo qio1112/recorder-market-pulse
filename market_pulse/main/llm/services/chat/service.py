@@ -1,4 +1,5 @@
 import re
+from time import monotonic
 
 from main.llm.runtime.agent import Agent, EvidenceError, Execution
 from main.llm.runtime.contracts import Context, Tool
@@ -8,6 +9,7 @@ from main.llm.tools.record_search import (
     RecordSearchUnavailable,
     create_qdrant_search_tool,
 )
+from main.llm.tools.search_enrichment import ReadBatch, SearchEnrichmentService, fits_context
 from main.llm.tools.web_search import (
     SEARCH_TOOL_NAME,
     SearchUnavailable,
@@ -71,10 +73,14 @@ def usage(step: Execution) -> str:
 class ChatService:
     config = CONFIG
 
-    def __init__(self, runtime: Runtime, web: SearxngMcpSearch, records: QdrantRecordSearch | None):
+    def __init__(
+        self, runtime: Runtime, web: SearxngMcpSearch, records: QdrantRecordSearch | None,
+        enrichment: SearchEnrichmentService | None = None,
+    ):
         self.runtime = runtime
         self.web = web
         self.records = records
+        self.enrichment = enrichment
 
     async def run(self, request: Request, context: Context) -> Output:
         auth = context.auth
@@ -98,6 +104,11 @@ class ChatService:
             else self.config
         )
         session = self.runtime.session(settings, context)
+        # Spend at most five seconds on reading, across all public searches.
+        # Keep the last ten seconds of the workflow for the answer.
+        reads = ReadBatch(deadline=monotonic() + settings.deadline - 10)
+        read_seconds = 5.0
+        snippets = {}
         tools = []
         required = [SEARCH_TOOL_NAME] if current else []
         private_history = any(record_search_requested([m]) for m in request.messages if m.role == "user")
@@ -109,6 +120,7 @@ class ChatService:
             return True
 
         async def web_search(args: WebQuery) -> WebResults:
+            nonlocal read_seconds
             # Never send a query derived from retrieved private records to a public tool.
             if session.private or re.search(r"\b(my|our|mine|recorder|private)\b", args.query, re.I):
                 raise SearchUnavailable("Private context")
@@ -136,7 +148,31 @@ class ChatService:
                     re.I,
                 ):
                     raise SearchUnavailable("Unverified public terms")
-            return WebResults(articles=await self.web.search(args.query))
+            original = await self.web.search(args.query)
+            articles = original
+            if self.enrichment:
+                started = monotonic()
+                articles = await self.enrichment.enrich(original, reads, seconds=read_seconds)
+                read_seconds -= monotonic() - started
+            result = WebResults(articles=articles)
+            if articles != original or any(len(a.summary) > 800 for a in original):
+                # Even raw search snippets can now be longer. Keep the former
+                # 800-character ceiling available for near-limit conversations.
+                snippets[result.model_dump_json()] = WebResults(articles=[
+                    a.model_copy(update={"summary": a.summary[:800]}) for a in original
+                ]).model_dump_json()
+            return result
+
+        def check_evidence(history):
+            check_results(history)
+            # Subsequent tool calls (including private records) may consume
+            # the headroom that was available at the first search.
+            if snippets and not fits_context(session, messages):
+                for message in messages:
+                    if message["role"] == "tool":
+                        content = message["content"]
+                        message["content"] = snippets.get(content, content)
+                snippets.clear()
 
         if not wants_records or current:
             tools.append(
@@ -162,7 +198,7 @@ class ChatService:
                 messages,
                 required=required,
                 eligible=eligible,
-                check_results=check_results,
+                check_results=check_evidence,
             )
         except EmptySearch as exc:
             answer = str(exc)

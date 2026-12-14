@@ -50,7 +50,7 @@ Related-record lookup follows the same route using the source record's embedding
 1. Vue requests the catalog and sends the selected model ID and messages to Spring Boot `/api/llm/chat/stream`.
 2. Spring checks admin access, issues an `llm` token and forwards the request to Market Pulse `/llm/chat/stream`.
 3. The registry creates a request context and a bounded chat session. Market Pulse builds the dated system prompt and retains user and assistant messages.
-4. Direct replies can complete without MCP discovery. The public search adapter opens an authenticated MCP session on demand.
+4. Direct replies can complete without MCP discovery. The public search adapter opens an authenticated MCP session on demand. Optional [URL enrichment](../url_reader/README.md) supplies up to 1,200 characters of public text per hit or retains its snippet before the next model turn.
 5. Admin requests for personal records or history can use `search_records`. Its identity comes from the verified token. It permits one call with up to five queries and ten excerpts.
 6. For mixed requests, public retrieval runs first. After retrieval of private records the session cannot send a web query or move the private context to another provider.
 7. A selected model stays fixed. If LM Studio rejects streaming before producing a response, the runtime requests a complete reply from the same model. A partial stream interrupted in transit fails without replay.
@@ -86,6 +86,7 @@ There is no prompt, parser, or backup label implementation in Java.
 3. A bounded worker pool sends one authenticated `POST /news/stock-summary` per group with `symbols` and a fixed `reporting_date`. Each request receives a fresh token.
 4. Market Pulse resolves the company or ETF exposure and applies the saved route and [monthly budget](scheduling-and-admin.md#llm-model-settings-and-cost). Yahoo Finance supplies ticker news in parallel with SearXNG. SearXNG searches the short subject with a week window, then adds an unrestricted query if results are sparse. In combined mode OpenAI also searches each verified symbol for additional stories.
 5. Python checks the reporting day, relevance, OpenAI citations and article IDs from SearXNG and Yahoo Finance. It merges overlapping results and reports unavailable searches separately from a verified empty result. If a provider throttles a request, Market Pulse keeps usable results. When no story survives, the response includes a rate-limit notice so Spring can still save the group.
+   For the shared SearXNG and Yahoo Finance summary, Market Pulse can read selected SearXNG links through the isolated URL reader after filtering and deduplication. A failed read keeps the original hit. The model receives transient evidence and the news API keeps original snippets and links.
 6. As each group finishes, Spring checks the exact symbol set and saves a public record with date, market and symbol labels. The record highlights each symbol in bold. Each story has a standalone URL followed by its search source when available. Spring starts the Qdrant upsert immediately.
 7. Record detail renders standalone HTTP(S) URLs as links. The stored content remains plain text.
 8. If a group fails, other groups can still finish. The automatic job retry uses the original group assignments and skips saved record IDs.

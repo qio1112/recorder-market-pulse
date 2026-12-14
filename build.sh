@@ -9,17 +9,18 @@ FRONTEND_PATH="./recorder-frontend"
 DOCKER_PUSH=false
 RUN_DOCKER_COMPOSE=true
 
-# Build targets: 1=frontend, 2=backend, 3=market-pulse
+# Build targets: 1=frontend, 2=backend, 3=market-pulse, 4=optional reader and proxy
 BUILD_FRONTEND=true
 BUILD_BACKEND=true
 BUILD_MARKET_PULSE=true
+BUILD_READER=false
 SKIP_BUILD=false
 
 usage() {
   cat <<'EOF'
 Usage: ./build.sh [options]
   --env-file <path>       Path to .env file (default: .env)
-  --build <list>          Comma-separated build targets: 1=frontend, 2=backend, 3=market-pulse (default: 1,2,3)
+  --build <list>          Targets: 1=frontend, 2=backend, 3=market-pulse, 4=url-reader (default: 1,2,3)
   --skip-build            Skip all build steps (frontend/backend/images) and just run docker compose
   --docker-push           After build, push images defined in docker-compose.yml
   --run-docker-compose <true|false>  Whether to run docker compose up (default: true)
@@ -37,13 +38,15 @@ while [[ $# -gt 0 ]]; do
       BUILD_FRONTEND=false
       BUILD_BACKEND=false
       BUILD_MARKET_PULSE=false
+      BUILD_READER=false
       IFS=',' read -r -a targets <<< "$2"
       for t in "${targets[@]}"; do
         case "$t" in
           1) BUILD_FRONTEND=true ;;
           2) BUILD_BACKEND=true ;;
           3) BUILD_MARKET_PULSE=true ;;
-          *) echo "Unknown build target: $t (use 1,2,3)" >&2; exit 1 ;;
+          4) BUILD_READER=true ;;
+          *) echo "Unknown build target: $t (use 1,2,3,4)" >&2; exit 1 ;;
         esac
       done
       shift 2
@@ -79,6 +82,18 @@ fi
 
 echo "Loading environment from $ENV_FILE"
 export $(grep -v '^#' "$ENV_FILE" | xargs)
+
+# A standalone reader build needs no database, model cache or application mounts.
+# Keep it independent of the full stack's setup and cleanup.
+if [[ "$BUILD_READER" == "true" && "$BUILD_BACKEND" == "false" &&
+      "$BUILD_MARKET_PULSE" == "false" && "$BUILD_FRONTEND" == "false" &&
+      "$RUN_DOCKER_COMPOSE" == "false" && "$SKIP_BUILD" == "false" ]]; then
+  docker compose --profile reader build url-reader
+  if [[ "$DOCKER_PUSH" == "true" ]]; then
+    docker compose --profile reader push url-reader
+  fi
+  exit 0
+fi
 
 : "${MARKET_PULSE_RESOURCE_PATH_SERVER:?MARKET_PULSE_RESOURCE_PATH_SERVER not set in env}"
 : "${BACKEND_APP_LOG_PATH_SERVER:?BACKEND_APP_LOG_PATH_SERVER not set in env}"
@@ -139,6 +154,10 @@ fi
 if [[ "$SKIP_BUILD" != "true" && "$BUILD_MARKET_PULSE" == "true" ]]; then
   services_to_build+=("market-pulse")
 fi
+if [[ "$SKIP_BUILD" != "true" && "$BUILD_READER" == "true" ]]; then
+  # Both reader processes use the same image. Starting them is opt-in via COMPOSE_PROFILES.
+  services_to_build+=("url-reader")
+fi
 
 if [[ "$SKIP_BUILD" != "true" && "${#services_to_build[@]}" -gt 0 ]]; then
   echo "Building Docker images via docker compose for: ${services_to_build[*]} ..."
@@ -148,7 +167,7 @@ if [[ "$SKIP_BUILD" != "true" && "${#services_to_build[@]}" -gt 0 ]]; then
   echo "Pruning dangling images..."
   docker image prune -f
 elif [[ "$SKIP_BUILD" != "true" ]]; then
-  echo "No Docker images selected for build (targets 2 or 3)."
+  echo "No Docker images selected for build (targets 2, 3 or 4)."
 fi
 
 if [[ "$RUN_DOCKER_COMPOSE" == "true" ]]; then

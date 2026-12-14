@@ -58,7 +58,11 @@ Each package under `main/llm/services/` contains `config.py`, `prompts.py`, `sch
 
 ### Response detail
 
-Both chat modes lead with the answer. Simple questions can get a short response. Analysis should keep the supporting figures, assumptions, trade-offs and meaningful uncertainty. Comparisons can use Markdown tables. Chat-to-record drafts retain decisions, rationale, references and open questions from the available transcript, with Markdown where it helps. Long transcripts still retain only the opening and latest exchanges within the 10,000-character limit.
+Both chat modes lead with the answer. When the evidence supports it, news, analysis and comparisons typically get 3–6 focused paragraphs or equivalent sections, roughly 250–450 words. The prompt asks for comparisons, reported causes, implications, trade-offs and uncertainties with sources near the claims they support. Explicit length requests take priority. Narrow factual questions and limited evidence can produce shorter replies.
+
+Daily news uses the same guidance for original snippets, enriched excerpts and supplemental search. A detailed event typically gets 100–180 words in one paragraph, up to 250 words for complex developments. A brief announcement can take one sentence. These are writing targets. The 1,200-character limit applies to each SearXNG input. The generation budgets and number of calls are unchanged.
+
+Chat-to-record drafts retain decisions, rationale, references and open questions from the available transcript, with Markdown where it helps. Long transcripts still retain only the opening and latest exchanges within the 10,000-character limit.
 
 Label generation favors specific entities, events and multiword concepts within the existing format limits. Health probes return only the expected JSON object.
 
@@ -90,6 +94,14 @@ Chat checks for usable results after each batch of tool calls. If a search yield
 
 The chat prompt asks for source URLs and record IDs. Missing, malformed or unmatched citations never trigger a rewrite or replace the answer. Chat does not verify model-generated URLs. The service matches bracketed IDs against the records retrieved for that request and includes only matches in `recordIds` for the UI.
 
+### Optional SearXNG enrichment
+
+`SEARXNG_ENRICHMENT_ENABLED` defaults to false. The [URL reader guide](../url_reader/README.md) covers deployment, access policy and rollback. The registry injects one `SearchEnrichmentService` into chat and stock news. It uses `tools/url_reader.py` over a dedicated Unix socket. No additional tool is exposed to the model.
+
+`tools/web_search.py` maps SearXNG content into `NewsArticle.summary` with a 1,200-character limit. The enrichment service works on copies. It coalesces duplicate requests, skips weak or conflicting matches and keeps the original snippet on a failed or late read. Original URLs, engine credits and ordering survive. Restoring snippets also protects the runtime input budget. Model input tokens can increase even though enrichment introduces no additional model turn.
+
+Chat enriches public results before returning `WebResults`, with a five-second total budget for the request. The reader never runs after private search. News uses up to 30 seconds per symbol after selection and before acquiring a generation slot. Only eligible SearXNG URLs are read. Instrument verification, Yahoo-only hits and supplemental hosted web search keep their existing paths.
+
 ### Tracked symbol files
 
 `main/api/symbol_api.py` maps job types to files in the mounted `resources/symbols` directory. Reads return each file's symbol list and SHA-256 digest. The editor submits the original list, version, proposed list and selection. Market Pulse verifies every file under a shared advisory lock before replacing changed files with staged files in the same directory. The service needs write access to this directory. A stale edit returns 409 and a difference summary. See [manual data updates](scheduling-and-admin.md#manual-data-updates) for the file mappings.
@@ -108,7 +120,7 @@ The chat prompt asks for source URLs and record IDs. Missing, malformed or unmat
    - **Combined mode** also runs OpenAI Web Search for each resolved symbol within budget. GPT-6 Luna or GPT-6.2 Sol receives the public instrument details, date and already covered headlines. Each pass uses low reasoning effort, `store=false`, a required live `web_search` tool and `max_tool_calls=1`. If the combined results contain fewer than two distinct stories and the requested limit allows more, try a shorter query. Each pass reserves budget separately. Each symbol gets at most two hosted searches per attempt.
    - Check each OpenAI link against that pass's tool sources and citation annotations. Normalize host case, default ports, trailing slashes, fragments and known tracking parameters. Preserve article IDs, paths, other query parameters and the original tool URL. The model supplies publication dates.
    - Interleave the results up to the shared per-symbol limit. Suppress repeated paragraphs and closely matching titles. When both searches return the same canonical URL, credit both on one article.
-5. Filter stories by relevance, publication date, URL and headline similarity. Exclude profiles, undated and future articles, and articles outside the reporting day in `APP_TIMEZONE`. The server never downloads the linked pages. The response sets `instrument_resolved` to false for unknown identities.
+5. Filter stories by relevance, publication date, URL and headline similarity. Exclude profiles, undated and future articles, and articles outside the reporting day in `APP_TIMEZONE`. Optional enrichment checks the subject and any extracted publication date against the selected story. Only the model evidence receives the excerpt. The response sets `instrument_resolved` to false for unknown identities.
 6. Each article includes `news_summary`, `link` and `search_sources`. Each symbol includes `searched_with`, `unavailable_searches` and `rate_limited`. A successful empty search gets a dated notice. An explicit rate limit during instrument verification, retrieval or inference leaves the group intact. Keep surviving stories and report incomplete coverage when there are none. A SearXNG outage with no eligible Yahoo articles remains retryable if no supplement succeeds and no rate limit was reported. If no provider succeeds, an unavailable search or model can return HTTP 503 and insufficient budget can return HTTP 402. Spring saves each completed group independently.
 
 New requests default to `{"primary":"local","fallback":"none","searchProvider":"searxng","monthlyBudgetUsd":10}`. For combined mode, set `searchProvider` to `combined` and `supplementalModel` to `gpt-6-luna` (default) or `gpt-6.2-sol`. Both routes include Yahoo Finance. Primary and fallback control the shared SearXNG and Yahoo Finance summaries. See the [Responses API search guide](https://developers.openai.com/api/docs/guides/tools-web-search) for tool limits and source metadata.
@@ -116,8 +128,6 @@ New requests default to `{"primary":"local","fallback":"none","searchProvider":"
 Per-pass logs include symbol, candidate and retained counts and rejection reasons. OpenAI logs distinguish an explicit `no_news` from candidates excluded by the local filters. SearXNG counts include prior results on the second pass. The diagnostics omit article content, queries and URLs.
 
 The tracked `resources/searxng/settings.yml` keeps Bing News for week queries and removes Reuters after repeated HTTP 401 errors. For deployment, remove `bing news` from any engine exclusion list in the mounted `searxng/settings.yml`, keep the Reuters exclusion and restart SearXNG if the file changed. The image build does not update that mount. MCP sessions use cloned stream endpoints so the transport can finish handling late SSE notifications during shutdown.
-
-The retained Yahoo news helper in `main/data_source/stock_news.py` is outside the active news pipeline.
 
 ## Qdrant
 

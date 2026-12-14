@@ -1,0 +1,8 @@
+# Match Market Pulse's MCP protocol generation. Pin the resolved tree in requirements.txt.
+mcp>=1.28.1,<2
+httpx==0.28.1
+h11>=0.16,<1
+idna>=3.10,<4
+lxml>=6.1,<7
+pydantic>=2.12,<3
+uvicorn>=0.40,<1

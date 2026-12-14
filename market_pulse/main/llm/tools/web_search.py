@@ -18,6 +18,7 @@ from main.llm.schemas import ApiModel, NewsArticle
 from main.utils.rate_limit import rate_limit_message
 
 SEARCH_TOOL_NAME = "searxng_web_search"
+MAX_RESULT_CHARS = 1200
 NEWS_ENGINES = {
     "bing news": "Bing News",
     "duckduckgo news": "DuckDuckGo News",
@@ -88,7 +89,10 @@ def articles_from_result(response, limit: int) -> list[NewsArticle]:
         if not isinstance(row, dict):
             continue
         link = str(row.get("url") or row.get("link") or "").strip()
-        parsed = urlsplit(link)
+        try:
+            parsed = urlsplit(link)
+        except ValueError:
+            continue
         if parsed.scheme not in ("http", "https") or not parsed.hostname or len(link) > 2048:
             continue
         title = str(row.get("title") or "").strip()[:300]
@@ -107,7 +111,7 @@ def articles_from_result(response, limit: int) -> list[NewsArticle]:
                 )),
                 title=title,
                 link=link,
-                summary=str(row.get("content") or row.get("description") or "")[:800],
+                summary=str(row.get("content") or row.get("description") or "")[:MAX_RESULT_CHARS],
                 publisher=str(row.get("publisher") or source.strip() or parsed.hostname)[:150],
                 publish_time=row.get("publishedDate")
                 or row.get("published_date")

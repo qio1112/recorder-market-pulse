@@ -487,3 +487,72 @@ def test_concurrent_groups_share_worker_and_inference_limits(runtime, monkeypatc
     assert peak == 2
     assert 1 < search.peak <= 3
     assert runtime.providers[0].timeout_seconds == 1
+
+
+@pytest.mark.parametrize("reader_outcome", ["ok", "offline", "stale", "mismatch", "budget"])
+def test_news_enriches_selected_searxng_hits_only_and_keeps_api_snippets(
+    runtime, monkeypatch, reader_outcome
+):
+    import json
+    from unittest.mock import AsyncMock
+
+    from main.llm.runtime.contracts import Context
+    from main.llm.tools.url_reader import ReadPage
+
+    search = Search()
+    original = NewsArticle(
+        title="Microsoft increases dividend", link="https://source.test/dividend?utm_source=search",
+        publish_time="1 hour ago", summary="Original snippet", engines=["Bing News"],
+    )
+    search.search = AsyncMock(return_value=[
+        original,
+        NewsArticle(
+            title="Microsoft released a patch", link="https://source.test/past",
+            publish_time="2025-04-01", summary="Stale snippet",
+        ),
+    ])
+    monkeypatch.setattr(
+        "main.llm.services.stock_news.feeds.get_symbol_news",
+        lambda *args, **kwargs: [
+            dict(
+                title=original.title, link="https://source.test/dividend",
+                publish_time="15 minutes ago", summary="Yahoo duplicate",
+            ),
+            dict(
+                title="Microsoft issued bonds", link="https://source.test/bonds",
+                publish_time="30 minutes ago", summary="Yahoo only",
+            ),
+        ],
+    )
+    reader = AsyncMock()
+    excerpt = "Microsoft increases its quarterly dividend to 19 cents per share."
+    reader.read.return_value = ReadPage(
+        status="ok", text=excerpt, media_type="text/html",
+        final_host="other.test" if reader_outcome == "mismatch" else "source.test",
+        published_at="2024-04-01" if reader_outcome == "stale" else "2026-04-01",
+        truncated=False,
+    )
+    if reader_outcome == "offline":
+        reader.read.side_effect = TimeoutError
+    service = build_registry(
+        runtime=runtime, web=search, reader=reader, resolver=ProfileResolver(search, fetch=profile)
+    ).services["stock_news"]
+    if reader_outcome == "budget":
+        service.config = service.config.model_copy(update={"token_budget": 3500})
+    runtime.client.script.append(Turn('{"stories":[{"article_id":1,"summary":"Dividend increased."}]}'))
+    context = Context(now=datetime.fromisoformat("2026-04-01T14:00:00-04:00"))
+    result = asyncio.run(service.run(searxng_request(symbols=["MSFT"]), context))
+    reader.read.assert_awaited_once_with(original.link)
+    assert len(runtime.client.calls) == 1 and not runtime.client.calls[0]["tools"]
+    payload = json.loads(runtime.client.calls[0]["messages"][1]["content"])
+    assert ("page excerpts" in runtime.client.calls[0]["messages"][0]["content"]) == (reader_outcome == "ok")
+    assert [row["summary"] for row in payload["results"]] == [
+        excerpt if reader_outcome == "ok" else "Yahoo duplicate", "Yahoo only",
+    ]
+    item = result.summaries[0]
+    saved = item.articles[0]
+    assert saved.summary == "Yahoo duplicate" and original.summary == "Original snippet"
+    assert saved.link == "https://source.test/dividend"
+    assert saved.search_sources == ["SearXNG (Bing News)", "Yahoo Finance"]
+    assert not item.unavailable_searches and not item.rate_limited
+    assert excerpt not in result.model_dump_json()

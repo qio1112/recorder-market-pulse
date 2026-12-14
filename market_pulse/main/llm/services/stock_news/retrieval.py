@@ -121,6 +121,15 @@ def prior_session_recap(text: str, day: date) -> bool:
     return bool(match and match[1].lower() != day.strftime("%A").lower())
 
 
+def matches_news_page(profile: Profile, text: str, published_at: str | None, now: datetime, day: date) -> bool:
+    """Reject conflicting reader evidence without changing the selected story."""
+    if published_at:
+        published = _date(published_at, now)
+        if not published or published > now or published.astimezone(now.tzinfo).date() != day:
+            return False
+    return relevant(profile, _words(text)) and not prior_session_recap(text, day)
+
+
 def article_key(link: str):
     """Compare article URLs without rewriting the original source saved in a record."""
     if not re.fullmatch(r'https?://[^\s/?#][^\s<>"\\]*', link, re.I):

@@ -5,6 +5,7 @@
 - `recorder-frontend/`: Vue 3 SPA, routes, Vuex stores, API wrappers, reusable components, and views.
 - `recorder-backend/`: Java 17/Spring Boot API, Spring Security, JPA persistence, files, email, alerts, admin jobs, and internal-service gateways.
 - `market_pulse/`: Python/FastAPI APIs, market and option data sources, a shared LLM runtime, Pydantic contracts, SearXNG MCP tools, and Qdrant embeddings.
+- `url_reader/` contains the optional MCP page reader and its restricted outbound proxy.
 - `docs/`: implementation-oriented architecture and flow documentation.
 - `docker-compose.yml`: local/production container topology.
 - `build.sh`: selective frontend, backend, and Market Pulse build/deployment helper.
@@ -19,8 +20,10 @@
 | Qdrant | Chunked vector index of Recorder records | Mounted persistent storage |
 | SearXNG | Search engine used by agents | Internet search providers |
 | SearXNG MCP | Authenticated HTTP MCP adapter exposing `searxng_web_search` | SearXNG |
+| URL reader | Extracts bounded plain text for eligible public URLs | Outbound proxy and offline Linux parser |
+| Outbound proxy | Validates destinations and connects to approved addresses | DNS and public HTTPS endpoints |
 
-The browser never calls Market Pulse, Qdrant, SearXNG, MCP, LM Studio, or OpenAI directly.
+The browser never calls Market Pulse, Qdrant, SearXNG, MCP, the URL reader, LM Studio, or OpenAI directly.
 
 ## Ownership Boundaries
 
@@ -81,6 +84,8 @@ Chat can use two request-scoped tools.
 Market Pulse resolves a company or ETF exposure before issuing a news query. The news service maps summary article IDs back to SearXNG and Yahoo Finance results. Optional OpenAI Web Search checks links against tool sources and citations. Market Pulse filters all sources by date and relevance, merges duplicates and reports the search sources. See the [service guide](../market_pulse/README.md) for extension points and limits.
 
 ## Container Networking
+
+The optional [URL reader](../url_reader/README.md) shares only a private socket volume with Market Pulse. Market Pulse mounts it read-only. The reader joins an isolated internal network with the outbound proxy. Only the proxy joins the dedicated uplink. Neither service publishes a port or receives the application environment file. Market Pulse has no startup dependency on either service.
 
 - Host port `8080`: Spring Boot/browser API.
 - Host port `8000` by default: Market Pulse diagnostics/development access.

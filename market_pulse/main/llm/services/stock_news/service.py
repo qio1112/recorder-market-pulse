@@ -1,6 +1,7 @@
 import asyncio
 from collections import Counter
 from datetime import datetime, timezone
+from time import monotonic
 from zoneinfo import ZoneInfo
 
 from openai import APIError
@@ -12,17 +13,19 @@ from main.llm.runtime.contracts import Context
 from main.llm.runtime.generation import Runtime, log
 from main.llm.runtime.usage import NewsBudgetExceeded
 from main.llm.schemas import StockNewsSummary, SummarizedArticle
+from main.llm.tools.search_enrichment import ReadBatch, SearchEnrichmentService, fits_context
 from main.llm.tools.web_search import SearchUnavailable, SearxngMcpSearch
 from main.utils.rate_limit import is_rate_limited
 
 from .config import CONFIG
 from .feeds import SEARXNG, YAHOO, searxng_news, yahoo_news
-from .prompts import SUMMARY_PROMPT, WEB_PROMPT, evidence, web_request
+from .prompts import ENRICHED_SUMMARY_PROMPT, SUMMARY_PROMPT, WEB_PROMPT, evidence, web_request
 from .retrieval import (
     BACKGROUND,
     article_key,
     cited_articles,
     clean_summary,
+    matches_news_page,
     merge_stories,
     prior_session_recap,
     query_for,
@@ -45,10 +48,14 @@ def tracked_symbols() -> list[str]:
 class StockNewsService:
     config = CONFIG
 
-    def __init__(self, runtime: Runtime, web: SearxngMcpSearch, resolver: ProfileResolver):
+    def __init__(
+        self, runtime: Runtime, web: SearxngMcpSearch, resolver: ProfileResolver,
+        enrichment: SearchEnrichmentService | None = None,
+    ):
         self.runtime = runtime
         self.web = web
         self.resolver = resolver
+        self.enrichment = enrichment
         # Share capacity across all groups running in this process.
         self.workers = asyncio.Semaphore(self.config.workers)
         self.generations = asyncio.Semaphore(self.config.generations)
@@ -126,6 +133,7 @@ class StockNewsService:
         now = context.now.astimezone(ZoneInfo(self.config.timezone))
         day = request.reporting_date or now.date()
         searches = {}
+        reads = ReadBatch(deadline=monotonic() + self.config.deadline - self.config.local_timeout_floor)
         active_calls = set()
 
         async def search(query, window):
@@ -284,6 +292,24 @@ class StockNewsService:
             articles = select_articles(
                 profile, web.articles + yahoo.articles, now, limit, self.config, day
             )
+            # A Yahoo hit may win the merge. Only fetch the URL actually
+            # supplied by SearXNG and keep the winning article for attribution.
+            prompt = SUMMARY_PROMPT
+            content = evidence(profile, articles, day)
+            if self.enrichment and web.articles:
+                web_urls = {article_key(a.link): a.link for a in web.articles}
+                excerpts = await self.enrichment.enrich(
+                    articles, reads, seconds=30,
+                    url_for=lambda a: web_urls.get(article_key(a.link)),
+                    accept=lambda page: matches_news_page(profile, page.text, page.published_at, now, day),
+                )
+                if excerpts != articles:
+                    candidate = evidence(profile, excerpts, day)
+                    if fits_context(session, [
+                        {"role": "system", "content": ENRICHED_SUMMARY_PROMPT},
+                        {"role": "user", "content": candidate},
+                    ]):
+                        prompt, content = ENRICHED_SUMMARY_PROMPT, candidate
 
             def validate(output: EvidenceSummary):
                 stories = {}
@@ -313,8 +339,8 @@ class StockNewsService:
 
             async with self.generations:
                 output = await session.generate(
-                    SUMMARY_PROMPT,
-                    evidence(profile, articles, day),
+                    prompt,
+                    content,
                     EvidenceSummary,
                     validate,
                 )
