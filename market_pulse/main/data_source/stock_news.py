@@ -30,13 +30,16 @@ def normalize_news_item(item: dict[str, Any]) -> dict[str, Any]:
         or _first_present(content, ["provider", "publisher", "source"])
         or ""
     )
-    link = (
-        _first_present(item, ["link", "url"])
-        or _first_present(content, ["canonicalUrl", "clickThroughUrl", "link", "url"])
-        or ""
-    )
-    if isinstance(link, dict):
-        link = link.get("url") or ""
+    if isinstance(publisher, dict):
+        publisher = _first_present(publisher, ["displayName", "name"]) or ""
+    link = ""
+    for value in (item.get("link"), item.get("url"), content.get("canonicalUrl"),
+                  content.get("clickThroughUrl"), content.get("link"), content.get("url")):
+        if isinstance(value, dict):
+            value = value.get("url")
+        if isinstance(value, str) and value.strip():
+            link = value.strip()
+            break
     summary = (
         _first_present(item, ["summary", "description"])
         or _first_present(content, ["summary", "description", "previewText"])

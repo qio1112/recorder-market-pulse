@@ -96,7 +96,9 @@
               {{ usage }}
             </div>
           </div>
-          <formatted-text class="content" :text="message.content" />
+          <chat-record-text v-if="message.role === 'assistant' && message.recordIds?.length"
+                            :text="message.content" :record-ids="message.recordIds" />
+          <formatted-text v-else class="content" :text="message.content" :source-tags="message.role === 'assistant'" />
           <button v-if="message.role === 'assistant'" type="button" class="inline-action"
                   @click="copyReply(message)">{{ copied === message ? 'Copied' : 'Copy' }}</button>
         </div>
@@ -149,6 +151,7 @@
 import { saveLlmChatAsRecord, getModels, modelLabel, streamChat } from '../api/LlmService.js'
 import { parseJwtInfo } from '../api/UserService.js'
 import FormattedText from '../components/ui/FormattedText.vue'
+import ChatRecordText from '../components/ChatRecordText.vue'
 
 const SYSTEM_MESSAGE = {
   role: 'system',
@@ -159,7 +162,7 @@ const CHAT_TOOL_USAGE_STORAGE_KEY = 'recorder.llmChat.showToolUsageInfo'
 
 export default {
   name: 'AdminLlmChatPage',
-  components: { FormattedText },
+  components: { FormattedText, ChatRecordText },
   data() {
     return {
       messages: [SYSTEM_MESSAGE],
@@ -299,8 +302,13 @@ export default {
       if (message.role === 'assistant' && /<\|?\/?tool_calls?\|?>/i.test(message.content)) {
         return null;
       }
+      // Older replies predate recordIds and passed strict validation of every bracketed ID.
+      const oldRecordReply = Array.isArray(message.toolUsages) &&
+        message.toolUsages.some(usage => typeof usage === 'string' && usage.startsWith('Used qdrant tool to search'));
       return {
         role: message.role,
+        recordIds: Array.isArray(message.recordIds) ? message.recordIds : oldRecordReply
+          ? Array.from(message.content.matchAll(/\[(\d+)\]/g), match => match[1]) : [],
         selection: message.selection,
         content: message.content,
         createdAt: this.isValidDateString(message.createdAt) ? message.createdAt : null,
@@ -311,13 +319,14 @@ export default {
         model: typeof message.model === 'string' ? message.model : null
       };
     },
-    createChatMessage(role, content, toolUsages = [], provider = null, model = null) {
+    createChatMessage(role, content, toolUsages = [], provider = null, model = null, recordIds = []) {
       return {
         role,
         selection: this.model,
         content,
         createdAt: new Date().toISOString(),
         toolUsages: Array.isArray(toolUsages) ? toolUsages : [],
+        recordIds: Array.isArray(recordIds) ? recordIds : [],
         provider: typeof provider === 'string' ? provider : null,
         model: typeof model === 'string' ? model : null
       };
@@ -399,7 +408,7 @@ export default {
         const response = await streamChat(history, this.model, this.controller.signal, this.receive);
         if (regenerate) this.messages.pop();
         this.messages.push(this.createChatMessage(
-          'assistant', response.reply, response.toolUsages, response.provider, response.model
+          'assistant', response.reply, response.toolUsages, response.provider, response.model, response.recordIds
         ));
         this.saveChatHistory();
       } catch (error) {

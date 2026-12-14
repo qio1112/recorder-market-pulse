@@ -8,11 +8,14 @@ sys.path.insert(0, str(MARKET_PULSE_ROOT))
 
 
 @pytest.fixture
-def runtime():
+def runtime(monkeypatch):
     from copy import deepcopy
 
     from main.llm.providers import ProviderConfig
     from main.llm.runtime.generation import Runtime
+
+    # Keep workflow tests offline. Yahoo-specific tests supply their own feed.
+    monkeypatch.setattr("main.llm.services.stock_news.feeds.get_symbol_news", lambda *args, **kwargs: [])
 
     class FakeClient:
         def __init__(self):

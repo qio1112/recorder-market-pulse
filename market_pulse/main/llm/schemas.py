@@ -35,6 +35,7 @@ class ChatRequest(ApiModel):
 
 class ChatResponse(ApiModel):
     reply: str
+    record_ids: list[str] = Field(default_factory=list, alias="recordIds")
     tool_usages: list[str] = Field(default_factory=list, alias="toolUsages")
     provider: str | None = None
     model: str | None = None
@@ -95,6 +96,7 @@ class StockNewsSummary(ApiModel):
     symbol: str
     summary: str
     instrument_resolved: bool = True
+    rate_limited: bool = False
     article_count: int = Field(ge=0)
     articles: list[SummarizedArticle] = Field(default_factory=list)
     searched_with: list[str] = Field(default_factory=list)

@@ -53,14 +53,12 @@ def check_results(history: list[Execution]) -> None:
         raise EmptySearch("I found no matching Recorder records for this request.")
 
 
-def citations_valid(reply: str, history: list[Execution]) -> bool:
-    ids, links = sources(history)
-    cited = set(re.findall(r"\[(\d+)\]", reply))
-    urls = {url.rstrip(".,;:!?)") for url in re.findall(r'https?://[^\s<>\]"]+', reply)}
-    searched = {step.name for step in history}
-    if ("search_records" in searched and not cited) or (SEARCH_TOOL_NAME in searched and not urls):
-        return False
-    return cited <= ids and urls <= {u.rstrip(".,;:!?)") for u in links}
+def linked_record_ids(reply: str, history: list[Execution]) -> list[str]:
+    """Identify links for the UI without changing or rejecting the reply."""
+    ids, _ = sources(history)
+    groups = re.findall(r"\[\s*([0-9]+(?:\s*,\s*[0-9]+)*)\s*\](?!\(|:\s*https?://)", reply, re.I)
+    cited = (value.strip() for group in groups for value in group.split(","))
+    return sorted(ids.intersection(cited))
 
 
 def usage(step: Execution) -> str:
@@ -163,7 +161,6 @@ class ChatService:
             answer = await agent.run(
                 messages,
                 required=required,
-                validate=citations_valid,
                 eligible=eligible,
                 check_results=check_results,
             )
@@ -173,6 +170,7 @@ class ChatService:
             answer = "I could not verify the requested information with the available search tools."
         return Output(
             reply=answer,
+            record_ids=linked_record_ids(answer, agent.history),
             tool_usages=[usage(step) for step in agent.history],
             provider=session.provider,
             model=session.model,

@@ -10,6 +10,7 @@ import numpy as np
 import pytest
 from fastapi.testclient import TestClient
 from qdrant_client import QdrantClient
+from yfinance.exceptions import YFRateLimitError
 
 from main.data_source.instrument_profile import Profile
 from main.llm import qdrant_embeddings as qe
@@ -112,6 +113,7 @@ def test_all_routes_and_aliases(client, runtime):
     )
     assert client.post("/llm/chat", json=CHAT, headers=headers()).json() == {
         "reply": "OK",
+        "recordIds": [],
         "toolUsages": [],
         "provider": "primary",
         "model": "primary",
@@ -190,6 +192,134 @@ def test_news_search_outage_is_retryable_not_no_news(client, runtime, failure, w
     assert not runtime.client.calls
 
 
+def throttled():
+    return httpx.HTTPStatusError(
+        "slow down", request=httpx.Request("GET", "https://example.test"), response=httpx.Response(429)
+    )
+
+
+def test_yahoo_and_searxng_share_a_summary_and_deduplicate_links(client, runtime, monkeypatch):
+    import json
+
+    calls = []
+
+    def yahoo(symbol, max_news):
+        calls.append((symbol, max_news))
+        return [
+            dict(web_story("https://example.test/?utm_campaign=yahoo", "Apple unveils new products"),
+                 publish_time="just now"),
+            dict(web_story("https://news.test/apple"), publish_time="just now"),
+            dict(web_story("https://news.test/old", "Apple raises prices"), publish_time="3 days ago"),
+            dict(web_story("https://news.test/other", "Another company raised prices"), publish_time="just now"),
+            dict(web_story("javascript:invalid"), publish_time="just now"),
+        ]
+
+    monkeypatch.setattr("main.llm.services.stock_news.feeds.get_symbol_news", yahoo)
+    runtime.client.script.append(Turn(
+        '{"stories":[{"article_id":1,"summary":"Apple unveiled new products."},'
+        '{"article_id":2,"summary":"Apple opened a factory."}]}'
+    ))
+    response = post_searxng(client, runtime)
+    assert response.status_code == 200 and calls == [("AAPL", 10)]
+    assert len(runtime.client.calls) == 1
+    results = json.loads(runtime.client.calls[0]["messages"][1]["content"])["results"]
+    assert [a["title"] for a in results] == ["Apple unveils new products", "Apple opens a new factory"]
+    assert all("link" not in a for a in results)
+    first, second = response.json()["summaries"][0]["articles"]
+    assert first["link"] == "https://example.test"
+    assert first["search_sources"] == ["SearXNG", "Yahoo Finance"]
+    assert second["search_sources"] == ["Yahoo Finance"]
+
+
+def test_rate_limited_symbol_does_not_cancel_siblings_or_trigger_paid_calls(client, runtime, monkeypatch):
+    async def search(*args, **kwargs):
+        raise SearchUnavailable("MCP unavailable") from ExceptionGroup("transport", [throttled()])
+
+    def yahoo(symbol, max_news):
+        if symbol == "B":
+            raise YFRateLimitError()
+        return [dict(web_story("https://news.test/" + symbol), publish_time="just now")]
+
+    monkeypatch.setattr("main.llm.services.stock_news.feeds.get_symbol_news", yahoo)
+    client.app.state.llm.services["stock_news"].web.search = search
+    runtime.providers = [runtime.providers[0].model_copy(update={"key": "local"})]
+    runtime.client.script.extend([Turn('{"stories":[{"article_id":1,"summary":"A new factory opened."}]}')] * 2)
+    response = client.post("/news/stock-summary", json={"symbols": ["A", "B", "C"]}, headers=headers())
+    assert response.status_code == 200
+    rows = response.json()["summaries"]
+    assert [item["symbol"] for item in rows] == ["A", "B", "C"]
+    assert [item["article_count"] for item in rows] == [1, 0, 1]
+    assert all(row["rate_limited"] for row in rows)
+    assert rows[0]["articles"][0]["search_sources"] == ["Yahoo Finance"]
+    assert rows[1]["unavailable_searches"] == ["SearXNG", "Yahoo Finance"]
+    assert "incomplete" in rows[1]["summary"] and len(runtime.client.calls) == 2
+
+
+@pytest.mark.parametrize("source", ["yahoo", "web", "summary"])
+def test_throttled_news_sources_and_models_are_nonfatal(client, runtime, monkeypatch, source):
+    def yahoo(symbol, max_news):
+        if source == "yahoo":
+            raise YFRateLimitError()
+        return []
+
+    async def search(query, **kwargs):
+        if source == "web" and kwargs["news_range"] is None:
+            raise SearchUnavailable("Too many requests")
+        return await Market().search(query, **kwargs)
+
+    monkeypatch.setattr("main.llm.services.stock_news.feeds.get_symbol_news", yahoo)
+    client.app.state.llm.services["stock_news"].web.search = search
+    if source == "summary":
+        runtime.client.script.extend([throttled(), throttled()])
+    else:
+        runtime.client.script.append(Turn('{"stories":[{"article_id":1,"summary":"Apple unveiled a product."}]}'))
+    response = post_searxng(client, runtime)
+    assert response.status_code == 200
+    item = response.json()["summaries"][0]
+    assert item["rate_limited"]
+    if source == "summary":
+        assert not item["articles"] and "incomplete" in item["summary"]
+    else:
+        assert item["articles"][0]["search_sources"] == ["SearXNG"]
+
+
+def test_all_sources_throttled_still_returns_a_complete_group(client, runtime, monkeypatch):
+    def yahoo(*args, **kwargs):
+        raise YFRateLimitError()
+
+    async def unavailable(*args, **kwargs):
+        raise SearchDegraded("One engine failed with HTTP 429")
+
+    monkeypatch.setattr("main.llm.services.stock_news.feeds.get_symbol_news", yahoo)
+    client.app.state.llm.services["stock_news"].web.search = unavailable
+    runtime.providers = [runtime.providers[0].model_copy(update={"key": "local"})]
+    symbols = ["A", "B", "C"]
+    response = client.post("/news/stock-summary", json={"symbols": symbols}, headers=headers())
+    assert response.status_code == 200
+    rows = response.json()["summaries"]
+    assert [row["symbol"] for row in rows] == symbols
+    assert all(row["rate_limited"] and not row["articles"] and "incomplete" in row["summary"] for row in rows)
+    assert not runtime.client.calls
+
+
+def test_rate_limited_openai_supplement_preserves_yahoo(client, runtime, combined_news, monkeypatch):
+    post, _ = combined_news
+    monkeypatch.setattr("main.llm.services.stock_news.feeds.get_symbol_news",
+                        lambda *args, **kwargs: [web_story("https://news.test/apple")])
+
+    async def complete(provider, *args, **kwargs):
+        if provider.name == "openai":
+            raise throttled()
+        return Turn('{"stories":[{"article_id":1,"summary":"Apple opened a factory."}]}')
+
+    monkeypatch.setattr(runtime.client, "complete", complete)
+    response = post(status="no_news")
+    assert response.status_code == 200
+    item = response.json()["summaries"][0]
+    assert item["rate_limited"] and item["unavailable_searches"] == ["OpenAI Web Search"]
+    assert item["articles"][0]["search_sources"] == ["Yahoo Finance"]
+
+
 @pytest.mark.parametrize("failed_window", ["week", None])
 def test_one_successful_empty_search_and_one_degraded_is_no_news(client, runtime, failed_window):
     async def search(query, *, news, news_range, limit):
@@ -247,6 +377,32 @@ def test_llm_requires_admin_even_with_valid_scope(client, admin):
         assert client.get("/llm/" + path, headers=headers(admin=admin)).status_code == 403
     for path in ("chat", "chat/stream", "chat-record"):
         assert client.post("/llm/" + path, json=CHAT, headers=headers(admin=admin)).status_code == 403
+
+
+def test_chat_stream_keeps_uncited_answer_without_reset_or_regeneration(client, runtime, monkeypatch):
+    import json
+
+    answer = "Apple unveiled new products today."
+    calls = []
+
+    async def complete(provider, *args, emit):
+        calls.append(provider.name)
+        if len(calls) == 1:
+            return Turn("", calls=[{
+                "id": "search", "type": "function",
+                "function": {"name": "searxng_web_search", "arguments": '{"query":"Apple news"}'},
+            }])
+        await emit({"type": "delta", "text": answer})
+        return Turn(answer)
+
+    monkeypatch.setattr(runtime.client, "complete", complete)
+    response = client.post("/llm/chat/stream", headers=headers(), json={
+        "messages": [{"role": "user", "content": "Apple news today"}]
+    })
+    events = [json.loads(line) for line in response.text.splitlines() if line]
+    assert [event["type"] for event in events] == ["tool", "delta", "done"]
+    assert events[-1]["reply"] == events[1]["text"] == answer
+    assert len(calls) == 2
 
 
 def test_stream_final_and_usage(client, runtime, tmp_path, monkeypatch):
@@ -461,7 +617,7 @@ def test_failed_supplement_is_visibly_partial(combined_news, options):
     assert response.status_code == 200 and len(requests) == 1
     summary = response.json()["summaries"][0]
     assert summary["unavailable_searches"] == ["OpenAI Web Search"]
-    assert summary["searched_with"] == ["SearXNG"]
+    assert summary["searched_with"] == ["SearXNG", "Yahoo Finance"]
 
 
 def test_native_search_sol_empty_and_budget(client, combined_news):
@@ -548,7 +704,7 @@ def test_combined_search_merges_sources_and_credits_both(news_with_local_story):
         "Apple opens a new factory"
     ]
     summary = response.json()["summaries"][0]
-    assert summary["searched_with"] == ["SearXNG", "OpenAI Web Search"]
+    assert summary["searched_with"] == ["SearXNG", "Yahoo Finance", "OpenAI Web Search"]
     assert not summary["unavailable_searches"]
     first, second = summary["articles"]
     assert first["link"] == "https://news.test/local"
@@ -589,7 +745,7 @@ def test_local_news_survives_paid_search_failure_and_can_run_without_it(news_wit
         assert response.status_code == 200
         summary = response.json()["summaries"][0]
         assert summary["articles"][0]["news_summary"] == "Apple opened a factory."
-        assert summary["searched_with"] == ["SearXNG"]
+        assert summary["searched_with"] == ["SearXNG", "Yahoo Finance"]
         assert summary["unavailable_searches"] == unavailable
     assert len(requests) == 1
 
@@ -605,7 +761,7 @@ def test_supplement_survives_searxng_failure(client, combined_news):
     assert response.status_code == 200
     summary = response.json()["summaries"][0]
     assert summary["articles"][0]["search_sources"] == ["OpenAI Web Search"]
-    assert summary["searched_with"] == ["OpenAI Web Search"]
+    assert summary["searched_with"] == ["Yahoo Finance", "OpenAI Web Search"]
     assert summary["unavailable_searches"] == ["SearXNG"]
 
 

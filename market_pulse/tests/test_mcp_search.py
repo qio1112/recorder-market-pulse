@@ -13,6 +13,7 @@ from main.llm.tools.web_search import (
     SearxngMcpSearch,
     articles_from_result,
 )
+from main.utils.rate_limit import is_rate_limited
 
 
 def test_authenticated_native_mcp_and_concurrent_queries(monkeypatch):
@@ -118,6 +119,28 @@ def test_parse_json_text_empty_and_tool_failure():
         parse("Error")
     with pytest.raises(SearchUnavailable):
         parse("No results found", True)
+
+
+@pytest.mark.parametrize("message", [
+    "HTTP 429: Too many requests",
+    "Search Degraded: No results for private query, and these engines failed: google (rate limited)",
+])
+def test_mcp_rate_limits_are_recognizable_without_echoing_the_tool_error(message):
+    result = CallToolResult(isError=True, content=[TextContent(type="text", text=message)])
+    with pytest.raises(SearchUnavailable) as failure:
+        articles_from_result(result, 5)
+    assert is_rate_limited(failure.value)
+    assert message not in str(failure.value)
+
+
+def test_mcp_transport_429_survives_exception_wrapping(monkeypatch):
+    real_client = httpx.AsyncClient
+    transport = httpx.MockTransport(lambda request: httpx.Response(429, json={"error": "throttled"}))
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: real_client(transport=transport, **kw))
+    search = SearxngMcpSearch("http://localhost:3000/mcp", "sample")
+    with pytest.raises(SearchUnavailable) as failure:
+        asyncio.run(search.search("market news", news=True))
+    assert is_rate_limited(failure.value)
 
 
 def test_mcp_discovery_restarts_after_timeout(monkeypatch):

@@ -12,6 +12,8 @@ from urllib.parse import urlsplit
 
 import yfinance as yf
 
+from main.utils.rate_limit import RateLimited, is_rate_limited
+
 log = logging.getLogger("uvicorn.error")
 
 BENCHMARK = re.compile(
@@ -149,16 +151,25 @@ class ProfileResolver:
                     self.cache.move_to_end(symbol)
                     return profile
                 del self.cache[symbol]
+            metadata_limited = False
             try:
                 profile = await asyncio.wait_for(asyncio.to_thread(self.fetch, symbol), 12)
             except Exception as exc:
                 log.warning("Metadata unavailable symbol=%s reason=%s", symbol, type(exc).__name__)
+                metadata_limited = is_rate_limited(exc)
                 profile = None
             if not profile:
-                listings = await self.search.search(
-                    f'"{symbol}" issuer ETF holdings site:nasdaq.com OR site:nyse.com'
-                )
+                try:
+                    listings = await self.search.search(
+                        f'"{symbol}" issuer ETF holdings site:nasdaq.com OR site:nyse.com'
+                    )
+                except Exception as exc:
+                    if metadata_limited:
+                        raise RateLimited("Instrument metadata rate limited") from exc
+                    raise
                 profile = from_listing(symbol, listings)
+                if not profile and metadata_limited:
+                    raise RateLimited("Instrument metadata rate limited")
             if profile:
                 self.cache[symbol] = (monotonic() + self.ttls[profile.kind], profile)
                 if len(self.cache) > self.capacity:

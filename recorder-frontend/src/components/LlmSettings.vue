@@ -11,8 +11,8 @@
         <div class="news-options">
           <label>News search
             <select v-model="news.searchProvider" @change="changeSearch">
-              <option value="searxng">SearXNG only</option>
-              <option value="combined">SearXNG + OpenAI Web Search</option>
+              <option value="searxng">SearXNG + Yahoo Finance</option>
+              <option value="combined">SearXNG + Yahoo Finance + OpenAI</option>
             </select>
           </label>
           <label v-if="combined">OpenAI search model
@@ -20,7 +20,7 @@
               <option v-for="m in searchModels" :key="m.id" :value="m.id">{{ label(m) }}</option>
             </select>
           </label>
-          <label>SearXNG summary model
+          <label>Summary model for SearXNG and Yahoo
             <select v-model="news.primary" @change="changed(news)">
               <option v-for="m in models" :key="m.id" :value="m.id">{{ label(m) }}</option>
             </select>
@@ -37,11 +37,11 @@
           </label>
         </div>
         <p v-if="combined && !searchModels.some(m => m.id === news.supplementalModel && m.available)" class="error">
-          OpenAI Web Search requires an API key in Market Pulse. SearXNG can still run.
+          OpenAI Web Search requires an API key in Market Pulse. SearXNG and Yahoo Finance can still run.
         </p>
-        <p v-if="combined">Both providers search each symbol. OpenAI adds up to two searches per attempt at $0.01 each, plus model tokens.</p>
+        <p v-if="combined">OpenAI Web Search adds up to two searches per symbol per attempt at $0.01 each, plus model tokens.</p>
         <p v-if="paidNewsSummary">The selected OpenAI summary model or fallback can incur token charges.</p>
-        <p v-else-if="!combined">SearXNG and local summaries have no OpenAI charges. Auto fallback uses only local models.</p>
+        <p v-else-if="!combined">SearXNG, Yahoo Finance and local summaries have no OpenAI charges. Auto fallback uses only local models.</p>
         <p>The limit covers OpenAI news searches and summaries. Each call reserves budget before it starts. Set 0 to block paid news calls.</p>
       </fieldset>
       <div class="choices heading"><span>Service</span><span>Primary model</span><span>Fallback</span></div>

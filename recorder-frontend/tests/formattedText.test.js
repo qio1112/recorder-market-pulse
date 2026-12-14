@@ -2,6 +2,68 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { renderFormattedText as render } from '../src/utils/formattedText.js';
 
+test('assistant source tags show the destination host and keep the full URL on hover and click', () => {
+  const url = 'https://www.example.org/reports/long-story?year=2026&quarter=3#outlook';
+  const escaped = url.replace('&', '&amp;');
+  for (const message of [url, 'See ' + url + '.', '<' + url + '>',
+    '[**Other site**](' + url + ' "Old title")', 'See [report][1].\n\n[1]: ' + url,
+    'Company | Source\n--- | ---\nTest | [1](' + url + ')']) {
+    const html = render(message, false, [], true);
+    assert.ok(html.includes('href="' + escaped + '"'));
+    assert.ok(html.includes('title="' + escaped + '"'));
+    assert.ok(html.includes('class="source-tag"'));
+    assert.ok(html.includes('target="_blank" rel="noopener noreferrer">example.org</a>'));
+    assert.doesNotMatch(html.replace(/<[^>]+>/g, ''), /https?:|long-story|Other site/);
+  }
+});
+
+test('source tags leave record IDs, code and other rendering modes alone', () => {
+  const text = 'See [811, 820] [source](https://news.example.org/page) and \x60https://code.example\x60.';
+  const html = render(text, false, ['811', '820'], true);
+  assert.equal(html.match(/class="source-tag"/g).length, 1);
+  assert.equal(html.match(/data-record-id=/g).length, 2);
+  assert.ok(html.includes('>news.example.org</a> and <code>https://code.example</code>.'));
+  assert.doesNotMatch(render(text, true, ['811', '820'], true), /source-tag|<a /);
+  assert.ok(render(text).includes('>source</a>'));
+  assert.doesNotMatch(render('[bad](javascript:alert(1))\n\nhttps://user@example.org', false, [], true), /<a /);
+});
+
+test('only verified, completed record citations become new-tab links', () => {
+  const text = 'Review [1234] with [1234] and [5].';
+  const html = render(text, false, ['1234']);
+  assert.equal(html.match(/href="#\/records\/1234" data-record-id="1234"/g).length, 2);
+  assert.equal(html.match(/target="_blank" rel="noopener noreferrer"/g).length, 2);
+  assert.ok(html.includes('>[1234]</a> and [5].'));
+  assert.doesNotMatch(render(text), /<a /);
+  assert.doesNotMatch(render(text, true, ['1234']), /<a /);
+});
+
+test('grouped record citations preserve punctuation and link each verified ID separately', () => {
+  const text = 'Review [811, 820] and [ 820,999, 811 ].';
+  const html = render(text, false, ['811', '820']);
+  assert.equal(html.replace(/<[^>]+>/g, '').trim(), text);
+  assert.deepEqual(Array.from(html.matchAll(/data-record-id="(\d+)"/g), m => m[1]), ['811', '820', '820', '811']);
+  assert.match(html, /\[<a href="#\/records\/811"[^>]*>811<\/a>, <a href="#\/records\/820"[^>]*>820<\/a>\]/);
+  assert.equal(html.match(/target="_blank" rel="noopener noreferrer"/g).length, 4);
+  assert.doesNotMatch(render(text, true, ['811', '820']), /<a /);
+  assert.doesNotMatch(render(text), /<a /);
+});
+
+test('grouped citations in code, Markdown links and unrelated text stay untouched', () => {
+  const html = render('[811, 820](https://example.test) and \x60[811, 820]\x60 and [811, text].', false, ['811', '820']);
+  assert.doesNotMatch(html, /data-record-id/);
+  assert.ok(html.includes('>811, 820</a> and <code>[811, 820]</code> and [811, text].'));
+});
+
+test('record links work in tables and leave code and existing web links alone', () => {
+  const html = render('Name | ID\n---|---\nTest | [48]\n\n[1](https://example.test/a) and ' +
+    '[Article [48]](https://example.test/b) and \x60[48]\x60.', false, ['1', '48']);
+  assert.equal(html.match(/data-record-id=/g).length, 1);
+  assert.match(html, /<td><a href="#\/records\/48"/);
+  assert.match(html, /href="https:\/\/example.test\/a"[^>]*>1<\/a>/);
+  assert.ok(html.includes('Article [48]</a> and <code>[48]</code>'));
+});
+
 test('market news highlights the ticker and keeps engine labels outside the article link', () => {
   const html = render([
     '**MSFT**', 'An update.',

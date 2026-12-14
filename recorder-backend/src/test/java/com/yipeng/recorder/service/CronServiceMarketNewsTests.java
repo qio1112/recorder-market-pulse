@@ -242,8 +242,39 @@ class CronServiceMarketNewsTests {
         assertEquals(group, failure.getDetails().get("failedSymbols"));
         assertEquals(List.of("AMD"), failure.getDetails().get("noNewsSymbols"));
         var result = handler.run(new JobContext(config, execution, failure.getDetails(), JobTriggerType.RETRY, admin));
-        assertEquals(Map.of("createdRecordIds", List.of(42L), "failedSymbols", List.of(), "noNewsSymbols", List.of()),
+        assertEquals(Map.of("createdRecordIds", List.of(42L), "failedSymbols", List.of(),
+                        "noNewsSymbols", List.of(), "rateLimitedSymbols", List.of()),
                 result.details());
+    }
+
+    @Test
+    void rateLimitsSaveTheGroupAndReportAffectedSymbolsSeparately() throws Exception {
+        var group = List.of("AMD", "MSFT", "SPY");
+        when(market.getTrackedNewsSymbols()).thenReturn(group);
+        when(market.getStockNewsSummary(group, "2026-12-11", Route.DEFAULT)).thenReturn(
+                new ObjectMapper().readValue("""
+                    {"summaries":[
+                        {"symbol":"AMD","article_count":0,"rate_limited":true,"summary":"Coverage incomplete."},
+                        {"symbol":"MSFT","article_count":1,"rate_limited":true,"articles":[
+                            {"news_summary":"Microsoft released a patch.","link":"https://news.example/msft",
+                             "search_sources":["Yahoo Finance"]}]},
+                        {"symbol":"SPY","article_count":0,"summary":"No verified news."}
+                    ]}
+                    """, StockNewsSummaryResponse.class));
+        when(records.createRecord(any(), anyList(), anyList(), anyList(), same(admin), isNull(),
+                eq(true), anyMap())).thenAnswer(call -> {
+            Record record = call.getArgument(0);
+            record.setId(42L);
+            return record;
+        });
+        var plan = cron.planMarketNews(true, null);
+        var saved = cron.createMarketNewsRecords(plan, 60);
+        assertEquals(1, saved.size());
+        assertTrue(saved.get(0).getContent().contains("**AMD**\nCoverage incomplete."));
+        assertTrue(saved.get(0).getContent().contains("https://news.example/msft\n*Via Yahoo Finance*"));
+        assertEquals(List.of("AMD", "MSFT"), plan.executionDetails().get("rateLimitedSymbols"));
+        assertEquals(List.of("SPY"), plan.executionDetails().get("noNewsSymbols"));
+        assertEquals(List.of(), plan.executionDetails().get("failedSymbols"));
     }
 
     @Test

@@ -101,17 +101,19 @@ The existing admin stock email includes the saved score and period or the index 
 | Spring HTTP read | 30 seconds for the symbol list, 46 minutes per summary request |
 | Market Pulse | 45 minutes per summary request, including time waiting for capacity |
 | Symbol processing | `STOCK_NEWS_MAX_CONCURRENT_AGENTS` defaults to 4 per process, range 1–4 |
+| Yahoo Finance ticker news | Up to two blocking requests per process, with a 12-second wait per symbol including queue time |
 | News inference | `STOCK_NEWS_MAX_CONCURRENT_GENERATIONS` defaults to 2 per process, range 1–4 |
 | Local news model | At least 300 seconds of client timeout per call. Larger configured values take precedence. |
 
 The record size is three symbols regardless of worker count. A local LM Studio server with a single inference slot can use `STOCK_NEWS_MAX_CONCURRENT_GENERATIONS=1` while retrieval continues in parallel.
 
-Spring saves each completed group independently. In the admin page's raw execution JSON, `details.createdRecordIds` lists saved records. Two sorted arrays show the outcome for individual symbols.
+Spring saves each completed group independently. In the admin page's raw execution JSON, `details.createdRecordIds` lists saved records. Three sorted arrays show the outcome for individual symbols.
 
-- `noNewsSymbols` lists verified instruments with zero daily stories. A saved record can contain a no-news notice.
-- `failedSymbols` lists all symbols in groups with no saved record, including unfinished groups. A symbol can appear in both lists if the search found no news and the record save failed.
+- `noNewsSymbols` lists verified instruments with zero daily stories and no reported rate limit.
+- `rateLimitedSymbols` lists symbols affected by upstream throttling, including symbols with surviving stories. A rate limit alone does not fail the job. If there are no usable stories, the record shows an incomplete-coverage notice.
+- `failedSymbols` lists all symbols in groups with no saved record, including unfinished groups. This can overlap either list if the record save failed.
 
-For HTTP failures, `failureReasons` identifies blocked groups and distinguishes insufficient budget from unavailable search or generation. Failed attempts also include `failedGroups`, `unfinishedGroups` and the original `newsPlan`. A retry retains no-news results from saved groups and refreshes the lists for groups it processes again. Automatic retries reuse the reporting date and skip completed groups. A separate manual run creates a fresh plan. The coordinator stops accepting results at its deadline, so late HTTP responses cannot create additional records.
+For HTTP failures, `failureReasons` identifies blocked groups and distinguishes insufficient budget from unavailable search or generation. Failed attempts also include `failedGroups`, `unfinishedGroups` and the original `newsPlan`. A retry retains no-news and rate-limit results from saved groups and refreshes the lists for groups it processes again. Automatic retries reuse the reporting date and skip completed groups. A separate manual run creates a fresh plan. The coordinator stops accepting results at its deadline, so late HTTP responses cannot create additional records.
 
 ## LLM model settings and cost
 
@@ -119,16 +121,16 @@ Open **Admin Tools → LLM model settings** above Other Jobs. Save settings appl
 
 | Service | Initial model | Initial fallback |
 | --- | --- | --- |
-| Daily market news | SearXNG only with primary LM Studio summaries | Off |
+| Daily market news | SearXNG + Yahoo Finance with primary LM Studio summaries | Off |
 | Record labels, Chat to record | Primary LM Studio | GPT-6 Luna if configured, then backup LM Studio |
 | Health check | All configured models | Each is tested independently |
 | Interactive chat | Available local model when possible | Same-model buffered reply if LM Studio rejects streaming |
 
-For **Daily market news**, select **SearXNG only** or **SearXNG + OpenAI Web Search**. Both use the selected SearXNG summary model and fallback. To keep news free of OpenAI charges, use SearXNG only with a local model and **Off** or **Auto**. Auto uses only local models for news. An explicit OpenAI summary model or fallback can incur token charges.
+For **Daily market news**, select **SearXNG + Yahoo Finance** or **SearXNG + Yahoo Finance + OpenAI**. SearXNG and Yahoo Finance share the selected summary model and fallback. To keep news free of OpenAI charges, use the first option with a local model and **Off** or **Auto**. Auto uses only local models for news. An explicit OpenAI summary model or fallback can incur token charges.
 
 Combined mode adds a search with GPT-6 Luna or GPT-6.2 Sol for every verified symbol within budget. It requires `OPENAI_API_KEY` in Market Pulse and sends the public instrument details, date and previously selected headlines. Up to two hosted searches per symbol per attempt can incur charges. Retrying an unsaved group can incur additional charges. The service merges distinct stories within the same article limit. Each story lists its search sources below the article link. Provider availability remains in the Market Pulse response. If one provider fails or the supplemental budget runs out, a successful result from the other provider can still be saved.
 
-Existing SearXNG settings keep their summary choices. Spring interprets saved OpenAI-only preferences and queued retries as combined mode, keeping the paid model for supplemental searches and using local summaries with fallback off for SearXNG.
+Existing SearXNG settings keep their summary choices. Spring interprets saved OpenAI-only preferences and queued retries as combined mode, keeping the paid model for supplemental searches and using local summaries with fallback off for SearXNG and Yahoo Finance.
 
 The monthly news limit starts at **$10 USD**. Enter zero to block paid news calls. It covers search fees and OpenAI news generation on either path, including explicitly selected OpenAI summary fallback. Chat and other jobs are separate. Before each paid call Market Pulse reserves enough for up to 131,072 input tokens, the output limit and any allowed searches. Parallel groups share one SQLite ledger. A group can be blocked while a positive balance remains. Confirmed usage replaces its reservation. Unconfirmed costs after interruption stay reserved for that calendar month in `APP_TIMEZONE`. The limit is local to this usage database and uses estimated prices. It cannot enforce a provider-wide billing cap.
 

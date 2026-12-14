@@ -44,6 +44,16 @@ def test_get_symbol_news_normalizes_symbol_and_limits_articles(monkeypatch):
     assert [article["title"] for article in articles] == ["one"]
 
 
+def test_nested_yahoo_provider_and_alternative_link():
+    result = normalize_news_item({"content": {
+        "provider": {"displayName": "Publisher", "url": "https://publisher.test"},
+        "canonicalUrl": {"url": None},
+        "clickThroughUrl": {"url": "https://news.test/story"},
+    }})
+    assert result["publisher"] == "Publisher"
+    assert result["link"] == "https://news.test/story"
+
+
 def test_get_default_news_symbols_from_news_symbols_file(monkeypatch):
     captured = {}
 

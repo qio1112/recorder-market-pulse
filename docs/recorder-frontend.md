@@ -53,7 +53,11 @@ Record components should treat Qdrant indexing as eventually consistent. Save/de
 
 `AdminLlmChatPage.vue` loads `/api/llm/models` without generating a reply. New chats prefer an available local model. An existing conversation remembers the last selection with its messages. If that local model disappears and no local model is available, choose a cloud model explicitly before sending history.
 
-`src/api/LlmService.js` sends the model ID and messages reduced to `{role, content}` with an authenticated streaming POST. `src/utils/llmStream.js` decodes UTF-8 across chunk boundaries. The UI batches streamed text for Markdown previews every 80 milliseconds and displays tool activity. Links stay inactive until the validated reply replaces the preview. Show tool info reveals the final tool descriptions.
+`src/api/LlmService.js` sends the model ID and messages reduced to `{role, content}` with an authenticated streaming POST. `src/utils/llmStream.js` decodes UTF-8 across chunk boundaries. The UI batches streamed text for Markdown previews every 80 milliseconds and displays tool activity. Links stay inactive until the final reply replaces the preview. Show tool info reveals the final tool descriptions.
+
+In completed assistant replies, web links appear as compact tags showing the destination host without a leading `www.`. Hovering shows the full URL and clicking opens it in a new tab. Copy preserves the original Markdown and URLs. User messages and record detail pages keep their original link labels.
+
+Completed assistant replies use `recordIds` to render verified citations such as `[1234]` as new-tab links to `#/records/1234`. In a group such as `[811, 820]`, each verified ID has its own link and preview. Older stored replies use the record search tool history. Hover or keyboard focus opens a compact preview in `ChatRecordText.vue`. The existing authenticated record endpoint checks access. The preview displays the title and content without loading attachments or embedded images. Escape dismisses it.
 
 Enter sends and Shift+Enter inserts a newline. Scrolling up pauses automatic scrolling. Stop cancels the browser request. Retry reuses the last unanswered message and Regenerate replaces the last answer only after success. Copy uses the browser clipboard. History retains completed replies, timestamps and model metadata locally. Authentication errors clear it.
 
@@ -67,7 +71,7 @@ When extending the response contract, update both `normalizeStoredMessage` and `
 
 ## Admin Tools
 
-`LlmSettings.vue` appears before Other Jobs. It loads the model catalog and saved preferences, then saves all rows together. Daily market news offers SearXNG only or SearXNG with OpenAI Web Search. The supplemental model selector appears only in combined mode. Both modes retain the SearXNG summary model, fallback and monthly USD limit. The Usage and cost link opens `LlmUsagePage.vue` with separate token charges, search fees and the current month’s news budget. See [admin controls](scheduling-and-admin.md#llm-model-settings-and-cost) for routing and reporting behavior.
+`LlmSettings.vue` appears before Other Jobs. It loads the model catalog and saved preferences, then saves all rows together. Daily market news searches SearXNG and Yahoo Finance with optional OpenAI Web Search. The supplemental model selector appears only in combined mode. Both modes retain the shared SearXNG and Yahoo Finance summary model, fallback and monthly USD limit. The Usage and cost link opens `LlmUsagePage.vue` with separate token charges, search fees and the current month’s news budget. See [admin controls](scheduling-and-admin.md#llm-model-settings-and-cost) for routing and reporting behavior.
 
 `AdminToolsPage.vue` uses `AdminToolsService.js` to display:
 

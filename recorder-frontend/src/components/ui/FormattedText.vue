@@ -9,11 +9,13 @@ export default {
   name: 'FormattedText',
   props: {
     text: { type: String, default: '' },
+    recordIds: { type: Array, default: () => [] },
+    sourceTags: Boolean,
     preview: Boolean
   },
   computed: {
     rendered() {
-      return renderFormattedText(this.text, this.preview);
+      return renderFormattedText(this.text, this.preview, this.recordIds, this.sourceTags);
     }
   }
 }
@@ -66,6 +68,30 @@ export default {
 
 .formatted-text :deep(a:hover),
 .formatted-text :deep(a:focus-visible) { color: #083d70; }
+
+.formatted-text :deep(a.source-tag) {
+  display: inline-block;
+  vertical-align: baseline;
+  max-width: 100%;
+  margin-inline: .12em;
+  padding: .1em .55em;
+  border: 1px solid #bee1df;
+  border-radius: 1em;
+  background: #edf9f8;
+  color: #075e65;
+  font-size: .85em;
+  font-weight: 600;
+  line-height: 1.4;
+  text-decoration: none;
+  overflow-wrap: anywhere;
+}
+.formatted-text :deep(a.source-tag)::after { content: ' ↗'; }
+.formatted-text :deep(a.source-tag:hover),
+.formatted-text :deep(a.source-tag:focus-visible) {
+  border-color: #509c9b;
+  background: #d9f2f0;
+  color: #064950;
+}
 
 .formatted-text :deep(code) {
   padding: .08em .28em;

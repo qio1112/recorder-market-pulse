@@ -14,6 +14,7 @@ from main.llm.providers import (
     is_provider_unavailable,
     resolve_model,
 )
+from main.utils.rate_limit import is_rate_limited
 
 from .client import InvalidCompletion, UnsupportedStream
 from .contracts import Context, ModelClient, Settings, Turn
@@ -38,6 +39,7 @@ class Session:
         self.index = self.turns = self.tokens = 0
         self.provider = self.model = None
         self.private = False
+        self.rate_limited = False
 
     async def turn(self, messages: list[dict], *, tools=(), schema=None, web_search_limit=0) -> Turn:
         if len(json.dumps(messages, ensure_ascii=False)) > self.settings.input_chars:
@@ -100,6 +102,7 @@ class Session:
                 raise
             except Exception as exc:
                 rejected = getattr(exc, "status_code", None) in {400, 401, 403, 404, 422, 429}
+                self.rate_limited |= is_rate_limited(exc)
                 if not attempt.expired() and not is_provider_unavailable(exc):
                     raise
                 log.warning(

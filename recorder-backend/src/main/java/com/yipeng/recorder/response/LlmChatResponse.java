@@ -7,6 +7,7 @@ public class LlmChatResponse {
 
     private String reply;
     private List<String> toolUsages = new ArrayList<>();
+    private List<String> recordIds = new ArrayList<>();
     private String provider;
     private String model;
 
@@ -32,6 +33,14 @@ public class LlmChatResponse {
 
     public List<String> getToolUsages() {
         return toolUsages;
+    }
+
+    public List<String> getRecordIds() {
+        return recordIds;
+    }
+
+    public void setRecordIds(List<String> recordIds) {
+        this.recordIds = recordIds == null ? new ArrayList<>() : new ArrayList<>(recordIds);
     }
 
     public void setToolUsages(List<String> toolUsages) {

@@ -169,6 +169,22 @@ def test_mixed_batch_preserves_order_and_evidence(runtime):
     assert len(runtime.client.calls) == 5 and not any(c["tools"] for c in runtime.client.calls)
 
 
+def test_metadata_throttling_does_not_fail_a_whole_group(runtime):
+    from yfinance.exceptions import YFRateLimitError
+
+    def throttled(symbol):
+        raise YFRateLimitError()
+
+    search = Search()
+    registry = build_registry(
+        runtime=runtime, web=search, resolver=ProfileResolver(search, fetch=throttled)
+    )
+    result = asyncio.run(registry.run("stock_news", searxng_request(symbols=["MSFT", "AMD", "SPY"])))
+    assert len(result.summaries) == 3
+    assert all(item.rate_limited and not item.instrument_resolved for item in result.summaries)
+    assert not runtime.client.calls
+
+
 def test_all_unresolved_and_mcp_failure_are_errors(runtime):
     search = Search()
     registry = build_registry(

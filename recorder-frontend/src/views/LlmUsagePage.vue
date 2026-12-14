@@ -53,7 +53,7 @@
       </section>
       <p v-if="totals.missing" class="warning">{{ totals.missing }} calls lack full token counts. Token charges for {{ totals.unpriced }} OpenAI calls are unknown.</p>
       <p class="workspace-muted">Counts include tool follow-ups, corrections and health probes. Cached tokens are part of input.
-        Estimates include standard OpenAI token rates and $0.01 per OpenAI search. Local inference and SearXNG have no API charge.</p>
+        Estimates include standard OpenAI token rates and $0.01 per OpenAI search. Local inference, SearXNG and Yahoo Finance have no API charge.</p>
     </template>
   </section>
 </template>

@@ -11,6 +11,8 @@ public class StockNewsSymbolSummaryResponse {
     private String summary;
     @JsonProperty("instrument_resolved")
     private boolean instrumentResolved = true;
+    @JsonProperty("rate_limited")
+    private boolean rateLimited;
     @JsonProperty("article_count")
     private Integer articleCount;
     private List<StockNewsArticleResponse> articles = new ArrayList<>();
@@ -45,6 +47,10 @@ public class StockNewsSymbolSummaryResponse {
 
     public boolean isInstrumentResolved() {
         return instrumentResolved;
+    }
+
+    public boolean isRateLimited() {
+        return rateLimited;
     }
 
     public void setInstrumentResolved(boolean instrumentResolved) {

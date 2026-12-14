@@ -15,6 +15,7 @@ from pydantic import BaseModel, Field
 
 from main.llm.runtime.generation import log
 from main.llm.schemas import ApiModel, NewsArticle
+from main.utils.rate_limit import rate_limit_message
 
 SEARCH_TOOL_NAME = "searxng_web_search"
 NEWS_ENGINES = {
@@ -63,6 +64,8 @@ def articles_from_result(response, limit: int) -> list[NewsArticle]:
     if response.isError:
         # The adapter reports partial engine failures as a tool error on empty searches.
         # Do not forward the message, which includes the user's query.
+        if any(block.type == "text" and rate_limit_message(block.text) for block in response.content):
+            raise SearchUnavailable("MCP search rate limited")
         if any(
             block.type == "text"
             and re.match(r"^\s*(?:🔍\s*)?Search Degraded:\s*No results\b", block.text, re.I)

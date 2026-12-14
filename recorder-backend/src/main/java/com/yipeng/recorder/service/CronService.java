@@ -205,10 +205,12 @@ public class CronService {
     }
 
     public record NewsPlan(String date, String titleBase, List<List<String>> groups,
-                           Map<String, Long> completed, Set<String> noNewsSymbols, Route routing) {
+                           Map<String, Long> completed, Set<String> noNewsSymbols,
+                           Set<String> rateLimitedSymbols, Route routing) {
         public NewsPlan {
             // Retries may restore an older plan that predates per-symbol reporting.
             noNewsSymbols = noNewsSymbols == null ? new TreeSet<>() : new TreeSet<>(noNewsSymbols);
+            rateLimitedSymbols = rateLimitedSymbols == null ? new TreeSet<>() : new TreeSet<>(rateLimitedSymbols);
         }
 
         public Map<String, Object> executionDetails() {
@@ -225,6 +227,7 @@ public class CronService {
             Map<String, Object> details = new LinkedHashMap<>();
             details.put("createdRecordIds", recordIds);
             details.put("noNewsSymbols", List.copyOf(noNewsSymbols));
+            details.put("rateLimitedSymbols", List.copyOf(rateLimitedSymbols));
             details.put("failedSymbols", failedSymbols);
             return details;
         }
@@ -259,7 +262,8 @@ public class CronService {
         for (int i = 0; i < symbols.size(); i += MARKET_NEWS_SUMMARY_SYMBOLS_PER_RECORD) {
             groups.add(symbols.subList(i, Math.min(i + MARKET_NEWS_SUMMARY_SYMBOLS_PER_RECORD, symbols.size())));
         }
-        return new NewsPlan(date, title, groups, new LinkedHashMap<>(), Set.of(), marketPulseApiService.newsRoute());
+        return new NewsPlan(date, title, groups, new LinkedHashMap<>(), Set.of(), Set.of(),
+                marketPulseApiService.newsRoute());
     }
 
     public List<Record> createMarketNewsRecords(NewsPlan plan, long runtimeSeconds) {
@@ -332,10 +336,14 @@ public class CronService {
         }
         // A retry can find a story for a symbol that previously had none.
         plan.noNewsSymbols().removeAll(group);
-        summaries.stream()
-                .filter(item -> item.isInstrumentResolved() && Integer.valueOf(0).equals(item.getArticleCount()))
-                .map(this::normalizeSymbol)
-                .forEach(plan.noNewsSymbols()::add);
+        plan.rateLimitedSymbols().removeAll(group);
+        for (StockNewsSymbolSummaryResponse item : summaries) {
+            if (item.isRateLimited()) {
+                plan.rateLimitedSymbols().add(normalizeSymbol(item));
+            } else if (item.isInstrumentResolved() && Integer.valueOf(0).equals(item.getArticleCount())) {
+                plan.noNewsSymbols().add(normalizeSymbol(item));
+            }
+        }
         String title = plan.titleBase() + " " + String.join("-", group);
         String content = buildMarketNewsSummaryContent(response.getGeneratedAt(), summaries);
         List<String> labels = new ArrayList<>(List.of("MARKET_NEWS_SUMMARY", "MARKET_PULSE", plan.date()));

@@ -57,7 +57,7 @@ class Agent:
         return output.model_dump_json()
 
     async def run(
-        self, messages: list[dict], *, required=(), validate=None, eligible=None, check_results=None
+        self, messages: list[dict], *, required=(), eligible=None, check_results=None
     ) -> str:
         settings = self.session.settings
         repairs = 0
@@ -91,16 +91,16 @@ class Agent:
                 continue
             reply = result.content.strip()
             missing = set(required) - {s.name for s in self.history}
-            if reply and not missing and (validate is None or validate(reply, self.history)):
+            if reply and not missing:
                 return reply
             if repairs >= settings.repairs:
-                raise EvidenceError("Missing tool evidence or invalid final answer")
+                raise EvidenceError("Missing required tool call or empty reply")
             if self.session.context.emit:
                 await self.session.context.emit({"type": "reset"})
             repairs += 1
             instruction = (
                 "Use the required tools first: " + ", ".join(sorted(missing))
                 if missing
-                else "Answer using only source IDs and exact URLs from tool results."
+                else "Please provide a non-empty answer to the question."
             )
             messages.append({"role": "user", "content": instruction})

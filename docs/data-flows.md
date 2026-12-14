@@ -54,8 +54,8 @@ Related-record lookup follows the same route using the source record's embedding
 5. Admin requests for personal records or history can use `search_records`. Its identity comes from the verified token. It permits one call with up to five queries and ten excerpts.
 6. For mixed requests, public retrieval runs first. After retrieval of private records the session cannot send a web query or move the private context to another provider.
 7. A selected model stays fixed. If LM Studio rejects streaming before producing a response, the runtime requests a complete reply from the same model. A partial stream interrupted in transit fails without replay.
-8. The chat service checks cited record IDs and URLs against the results and builds usage descriptions from actual calls.
-9. Spring relays the events. Vue shows provisional deltas, tool activity and resets. Only `done` supplies the final `reply`, `toolUsages`, `provider` and `model` for history.
+8. The prompt asks for citations. Chat keeps the answer even if citations are missing or malformed. It matches bracketed IDs against returned records for clickable links and builds usage descriptions from actual calls.
+9. Spring relays the events. Vue shows provisional deltas, tool activity and resets. Only `done` supplies the final `reply`, `recordIds`, `toolUsages`, `provider` and `model` for history.
 10. Market Pulse records call metrics independently of the browser. Legacy clients can still request a complete answer over `POST /api/llm/chat`.
 
 The removed “use record agent” UI is not part of routing. Compatibility request fields may force record context for older callers, but normal Vue chat relies on Market Pulse's routing rules.
@@ -84,8 +84,8 @@ There is no prompt, parser, or backup label implementation in Java.
 1. The DB-backed `MARKET_NEWS_SUMMARY_RECORD` handler starts in Spring Boot.
 2. Spring uses the manual execution's checked symbols when available. Otherwise it fetches `GET /news/symbols` using a system `llm` token. It sorts the symbols and assigns them to groups of three. The final group can be smaller.
 3. A bounded worker pool sends one authenticated `POST /news/stock-summary` per group with `symbols` and a fixed `reporting_date`. Each request receives a fresh token.
-4. Market Pulse resolves the company or ETF exposure and applies the saved route and [monthly budget](scheduling-and-admin.md#llm-model-settings-and-cost). SearXNG searches the short subject with a week window, then adds an unrestricted query if results are sparse. In combined mode OpenAI also searches each verified symbol for additional stories.
-5. Python checks the reporting day, relevance, OpenAI citations and SearXNG article IDs. It merges overlapping results and reports unavailable searches separately from a verified empty result. One successful provider is enough to continue.
+4. Market Pulse resolves the company or ETF exposure and applies the saved route and [monthly budget](scheduling-and-admin.md#llm-model-settings-and-cost). Yahoo Finance supplies ticker news in parallel with SearXNG. SearXNG searches the short subject with a week window, then adds an unrestricted query if results are sparse. In combined mode OpenAI also searches each verified symbol for additional stories.
+5. Python checks the reporting day, relevance, OpenAI citations and article IDs from SearXNG and Yahoo Finance. It merges overlapping results and reports unavailable searches separately from a verified empty result. If a provider throttles a request, Market Pulse keeps usable results. When no story survives, the response includes a rate-limit notice so Spring can still save the group.
 6. As each group finishes, Spring checks the exact symbol set and saves a public record with date, market and symbol labels. The record highlights each symbol in bold. Each story has a standalone URL followed by its search source when available. Spring starts the Qdrant upsert immediately.
 7. Record detail renders standalone HTTP(S) URLs as links. The stored content remains plain text.
 8. If a group fails, other groups can still finish. The automatic job retry uses the original group assignments and skips saved record IDs.

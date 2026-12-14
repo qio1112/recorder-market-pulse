@@ -31,11 +31,11 @@ The runtime bounds serialized message size and tracks usage across turns. When p
 
 Use the request context when creating sessions so calls respect saved model preferences. The shared runtime handles provider selection, token accounting and cost estimates. New selectable jobs also need a key in Spring's `LlmPreferenceService` and a display label in Vue's `LlmService.js`. Credentials stay in Market Pulse.
 
-Chat streams partial text and tool status through the optional async event callback. Keep the final validated response as the source for saved history. See [transport and usage](../docs/market-pulse.md#transport-and-usage) and [admin settings](../docs/scheduling-and-admin.md#llm-model-settings-and-cost).
+Chat streams partial text and tool status through the optional async event callback. Use the final response for saved history. Chat requests citations in the prompt and preserves replies regardless of citation formatting. See [transport and usage](../docs/market-pulse.md#transport-and-usage) and [admin settings](../docs/scheduling-and-admin.md#llm-model-settings-and-cost).
 
 ## News processing
 
-Spring reads the tracked list through `GET /news/symbols` and submits separate `POST /news/stock-summary` requests with up to three symbols and a shared `reporting_date`. The aggregate API can omit both fields. SearXNG searches each verified symbol and defaults to local summaries. Combined mode adds OpenAI Web Search with Luna or Sol and merges the results. Each article pairs `news_summary` with its original `link` and `search_sources`. See [news processing](../docs/market-pulse.md#stock-news) for routing, validation and budget behavior.
+Spring reads the tracked list through `GET /news/symbols` and submits separate `POST /news/stock-summary` requests with up to three symbols and a shared `reporting_date`. The aggregate API can omit both fields. SearXNG and Yahoo Finance search each verified symbol in parallel and share a local summary model by default. Rate-limited symbols keep available articles and remain in their group. Combined mode adds OpenAI Web Search with Luna or Sol and merges the results. Each article pairs `news_summary` with its original `link` and `search_sources`. See [news processing](../docs/market-pulse.md#stock-news) for routing, validation and budget behavior.
 
 The default process limits allow four concurrent symbol workflows and two concurrent model calls across all groups. Local news calls get a minimum timeout of five minutes. See [job settings](../docs/scheduling-and-admin.md#market-news-job) for the full timeout and concurrency configuration.
 

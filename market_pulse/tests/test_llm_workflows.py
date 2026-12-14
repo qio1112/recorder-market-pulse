@@ -93,26 +93,91 @@ def test_private_reply_and_legacy_flags(runtime, text, flags):
     records = Records()
     runtime.client.script.extend([call("search_records", queries=["Apple"]), Turn("Review [48].")])
     response = chat(runtime, text, records, **flags)
+    assert response.record_ids == ["48"]
     assert records.calls == [dict(user_id="42", queries=["Apple"], limit=10)]
     assert response.tool_usages == ["Used qdrant tool to search ['Apple']"]
     assert runtime.client.calls[1]["messages"][-1]["tool_call_id"] == "call_search_records"
 
 
-def test_mixed_and_citation_correction(runtime):
+def test_mixed_answer_keeps_unmatched_references_without_linking_unknown_records(runtime):
     records, web = Records(), Web()
+    reply = "Review [48] and [99] alongside https://other.example/report"
     runtime.client.script.extend(
         [
             call(SEARCH_TOOL_NAME, query="Apple news"),
             call("search_records", queries=["Apple"]),
-            Turn("Made up [99] https://wrong.example"),
-            Turn("[48] https://example.com/news"),
+            Turn(reply),
         ]
     )
     response = chat(runtime, "Compare my Apple trades with Apple news", records, web)
     assert len(records.calls) == len(web.calls) == 1
-    assert response.reply == "[48] https://example.com/news"
+    assert response.reply == reply and response.record_ids == ["48"]
+    assert len(runtime.client.calls) == 3
     assert len(response.tool_usages) == 2
     assert not runtime.client.calls[-1]["tools"]
+
+
+@pytest.mark.parametrize("source", [
+    "Apple announced a new product.",
+    "[1](https://example.com/news)",
+    "[1] https://example.com/news",
+    "[Source](https://EXAMPLE.com:443/news/#details)",
+    "https://example.com/news?utm_source=feed&utm_campaign=chat",
+    "https://example.com/news?id=3",
+    "Read more [here](https://example.com/unfinished",
+])
+def test_web_answer_is_preserved_regardless_of_citations(runtime, source):
+    runtime.client.script.extend([call(SEARCH_TOOL_NAME, query="Apple news"), Turn(source)])
+    result = chat(runtime, "Apple news today", web=Web())
+    assert result.reply == source and not result.record_ids
+    assert len(runtime.client.calls) == 2
+
+
+def test_mixed_answer_only_links_verified_record_ids(runtime):
+    reply = "See [48] and the announcement [1](https://example.com/news)."
+    runtime.client.script.extend([
+        call(SEARCH_TOOL_NAME, query="Apple news"),
+        call("search_records", queries=["Apple"]), Turn(reply),
+    ])
+    result = chat(runtime, "Compare my Apple trades with Apple news", Records(), Web())
+    assert result.reply == reply and result.record_ids == ["48"]
+
+
+@pytest.mark.parametrize("reply,linked", [
+    ("You reviewed your Apple trades.", []),
+    ("See [99].", []),
+    ("[48](https://example.com/news)", []),
+    ("See [48]. Original link: https://example.com/news", ["48"]),
+])
+def test_record_citations_only_control_which_ids_become_links(runtime, reply, linked):
+    runtime.client.script.extend([call("search_records", queries=["Apple"]), Turn(reply)])
+    result = chat(runtime, "Search my Apple notes", Records())
+    assert result.reply == reply and result.record_ids == linked
+    assert len(runtime.client.calls) == 2
+
+
+@pytest.mark.parametrize("reply,linked", [
+    ("See [811, 820].", ["811", "820"]),
+    ("See [820,811] and [811, 999, 811].", ["811", "820"]),
+    ("See [ 811 , 999 ].", ["811"]),
+    ("[811, 820](https://example.com/report)", []),
+    ("[811, 820]: https://example.com/report", []),
+])
+def test_grouped_record_citations_only_link_retrieved_ids(runtime, reply, linked):
+    class MultipleRecords:
+        def search(self, **kwargs):
+            return {
+                "queries": kwargs["queries"],
+                "records": [
+                    {"record_id": record_id, "title": "Apple", "text": "Quarterly review."}
+                    for record_id in ("811", "820", "900")
+                ],
+            }
+
+    runtime.client.script.extend([call("search_records", queries=["Apple"]), Turn(reply)])
+    result = chat(runtime, "Search my Apple notes", MultipleRecords())
+    assert result.reply == reply
+    assert result.record_ids == linked
 
 
 def test_nonadmin_cannot_trigger_private_search(runtime):
@@ -160,26 +225,26 @@ def test_mixed_question_requires_usable_records_even_after_web_success(runtime, 
     assert len(result.tool_usages) == len(runtime.client.calls) == 2
 
 
-@pytest.mark.parametrize("incomplete", ["No sources", "Only [48]", "Only https://example.com/news"])
-def test_mixed_answer_must_cite_each_source_type(runtime, incomplete):
+@pytest.mark.parametrize("reply", ["No sources", "Only [48]", "Only https://example.com/news"])
+def test_mixed_answer_accepts_partial_or_missing_citations(runtime, reply):
     runtime.client.script.extend(
         [
             call(SEARCH_TOOL_NAME, query="Apple news"),
             call("search_records", queries=["Apple"]),
-            Turn(incomplete),
-            Turn("Review [48] alongside https://example.com/news"),
+            Turn(reply),
         ]
     )
     result = chat(runtime, "Compare my Apple trades with Apple news", Records(), Web())
-    assert result.reply == "Review [48] alongside https://example.com/news"
+    assert result.reply == reply and len(runtime.client.calls) == 3
 
 
-def test_uncited_web_answer_fails_closed_after_correction(runtime):
+def test_required_web_search_still_runs_before_answering(runtime):
+    web = Web()
     runtime.client.script.extend(
-        [call(SEARCH_TOOL_NAME, query="Apple news"), Turn("Unverified"), Turn("Still unverified")]
+        [Turn("Before search"), call(SEARCH_TOOL_NAME, query="Apple news"), Turn("After search")]
     )
-    result = chat(runtime, "Apple news today", web=Web())
-    assert "could not verify" in result.reply
+    result = chat(runtime, "Apple news today", web=web)
+    assert result.reply == "After search" and web.calls == ["Apple news"]
 
 
 def test_invalid_tool_and_excess_search_do_not_execute(runtime):

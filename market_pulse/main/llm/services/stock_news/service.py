@@ -12,12 +12,15 @@ from main.llm.runtime.contracts import Context
 from main.llm.runtime.generation import Runtime, log
 from main.llm.runtime.usage import NewsBudgetExceeded
 from main.llm.schemas import StockNewsSummary, SummarizedArticle
-from main.llm.tools.web_search import SearchDegraded, SearchUnavailable, SearxngMcpSearch
+from main.llm.tools.web_search import SearchUnavailable, SearxngMcpSearch
+from main.utils.rate_limit import is_rate_limited
 
 from .config import CONFIG
+from .feeds import SEARXNG, YAHOO, searxng_news, yahoo_news
 from .prompts import SUMMARY_PROMPT, WEB_PROMPT, evidence, web_request
 from .retrieval import (
     BACKGROUND,
+    article_key,
     cited_articles,
     clean_summary,
     merge_stories,
@@ -29,13 +32,8 @@ from .retrieval import (
 from .schemas import EvidenceSummary, Output, Request, WebReport
 
 
-SEARXNG = "SearXNG"
 OPENAI = "OpenAI Web Search"
 SEARCH_FAILURES = (SearchUnavailable, NoLlmProviderAvailable, NewsBudgetExceeded, APIError, ValueError)
-
-
-def searxng_source(article):
-    return f"{SEARXNG} ({', '.join(article.engines)})" if article.engines else SEARXNG
 
 
 def tracked_symbols() -> list[str]:
@@ -149,7 +147,19 @@ class StockNewsService:
                 raise
 
         async def generate(symbol):
-            profile = await self.resolver.resolve(symbol)
+            try:
+                profile = await self.resolver.resolve(symbol)
+            except Exception as exc:
+                if not is_rate_limited(exc):
+                    raise
+                log.warning("%s news symbol=%s profile rate_limited", context.trace, symbol)
+                return (
+                    StockNewsSummary(
+                        symbol=symbol, article_count=0, instrument_resolved=False, rate_limited=True,
+                        summary="Instrument verification was temporarily rate limited.",
+                    ),
+                    None, None, False,
+                )
             if not profile:
                 return (
                     StockNewsSummary(
@@ -173,17 +183,37 @@ class StockNewsService:
             session = self.runtime.session(self.config, context)
             searched, unavailable = [], []
             supplemental_model = request.routing.supplemental_model
-            try:
-                used = await searxng_news(session, profile, symbol, limit)
-                searched.append(SEARXNG)
-            except SEARCH_FAILURES as exc:
-                if not supplemental_model:
-                    raise
-                log.warning("%s news symbol=%s searxng reason=%s", context.trace, symbol, type(exc).__name__)
-                unavailable.append(SEARXNG)
-                used = []
+            web, yahoo = await asyncio.gather(
+                searxng_news(search, profile, now, day, limit, self.config, context.trace),
+                yahoo_news(profile, now, day, limit, self.config, context.trace),
+            )
+            limited = web.limited or yahoo.limited
+            for name, feed in ((SEARXNG, web), (YAHOO, yahoo)):
+                if feed.error is None or feed.articles:
+                    searched.append(name)
+                if feed.error is not None:
+                    unavailable.append(name)
+
+            # An empty ticker feed alone cannot establish that there was no news.
+            # Keep genuine outages retryable unless the supplement covers them.
+            free_failed = web.error is not None and not (web.articles or yahoo.articles)
+            if free_failed and not (limited or supplemental_model):
+                raise web.error
+            used = []
+            if web.articles or yahoo.articles:
+                try:
+                    used = await summarize_articles(session, profile, symbol, limit, web, yahoo)
+                except SEARCH_FAILURES as exc:
+                    summary_limited = session.rate_limited or is_rate_limited(exc)
+                    if not supplemental_model and not summary_limited:
+                        raise
+                    limited |= summary_limited
+                    free_failed = True
+                    log.warning("%s news symbol=%s summary reason=%s", context.trace, symbol, type(exc).__name__)
+                limited |= session.rate_limited
 
             if supplemental_model:
+                cloud = None
                 try:
                     provider = next(
                         (p for p in self.runtime.providers
@@ -205,7 +235,8 @@ class StockNewsService:
                         session = cloud
                     used = merge_stories(used, extra, limit, self.config)
                 except SEARCH_FAILURES as exc:
-                    if not searched:
+                    limited |= is_rate_limited(exc) or (cloud is not None and cloud.rate_limited)
+                    if free_failed and not limited:
                         raise
                     log.warning(
                         "%s news symbol=%s supplement=%s retained=%d",
@@ -214,12 +245,16 @@ class StockNewsService:
                     unavailable.append(
                         f"{OPENAI} (budget limit)" if isinstance(exc, NewsBudgetExceeded) else OPENAI
                     )
+                if cloud is not None:
+                    limited |= cloud.rate_limited
             log.info(
-                "%s news symbol=%s search=%s provider=%s model=%s articles=%d",
-                context.trace, symbol, searched, session.provider, session.model, len(used),
+                "%s news symbol=%s search=%s provider=%s model=%s articles=%d rate_limited=%s",
+                context.trace, symbol, searched, session.provider, session.model, len(used), limited,
             )
             summary = "\n\n".join(a.news_summary for a in used)
-            if not used:
+            if not used and limited:
+                summary = f"News coverage for {day.isoformat()} is incomplete due to a rate limit."
+            elif not used:
                 qualifier = " from the available search" if unavailable else ""
                 summary = f"No verified news{qualifier} for {day.isoformat()}."
             return (
@@ -227,6 +262,7 @@ class StockNewsService:
                     symbol=symbol,
                     summary=summary,
                     article_count=len(used),
+                    rate_limited=limited,
                     articles=used,
                     searched_with=searched,
                     unavailable_searches=unavailable,
@@ -236,42 +272,18 @@ class StockNewsService:
                 True,
             )
 
-        async def searxng_news(session, profile, symbol, limit):
-            # The day filter can be empty after UTC midnight. The short week query
-            # recovers local-day articles. An unrestricted pass includes engines
-            # without time-range support, still subject to the same date checks.
-            results = []
-            articles = []
-            successful = False
-            subject = subject_for(profile)
-            broad = query_for(profile) if profile.kind == "ETF" else f"{subject} news"
-            for query, window in ((subject, "week"), (broad, None)):
-                try:
-                    extra = await search(query, window)
-                except SearchUnavailable as exc:
-                    log.warning(
-                        "%s news symbol=%s search=searxng window=%s reason=%s retained=%d",
-                        context.trace, symbol, window or "all", type(exc).__name__, len(articles),
-                    )
-                    if isinstance(exc, SearchDegraded) and window == "week":
-                        continue
-                    if articles or (successful and isinstance(exc, SearchDegraded)):
-                        break
-                    raise
-                successful = True
-                results.extend(extra)
-                rejected = Counter()
-                articles = select_articles(
-                    profile, results, now, limit, self.config, day, rejected=rejected
-                )
-                log.info(
-                    "%s news symbol=%s search=searxng window=%s candidates=%d retained=%d rejected=%s",
-                    context.trace, symbol, window or "all", len(results), len(articles), dict(rejected),
-                )
-                if len(articles) >= limit:
-                    break
-            if not articles:
-                return []
+        async def summarize_articles(session, profile, symbol, limit, web, yahoo):
+            # Keep provenance outside the prompt. Credit both sources for an
+            # identical URL, even when the feeds have different tracking tags.
+            sources = {}
+            for article in web.articles:
+                engines = ", ".join(article.engines)
+                sources[article_key(article.link)] = [f"{SEARXNG} ({engines})" if engines else SEARXNG]
+            for article in yahoo.articles:
+                sources.setdefault(article_key(article.link), []).append(YAHOO)
+            articles = select_articles(
+                profile, web.articles + yahoo.articles, now, limit, self.config, day
+            )
 
             def validate(output: EvidenceSummary):
                 stories = {}
@@ -309,7 +321,7 @@ class StockNewsService:
             return [
                 SummarizedArticle(
                     **articles[story.article_id - 1].model_dump(), news_summary=story.summary,
-                    search_sources=[searxng_source(articles[story.article_id - 1])],
+                    search_sources=sources[article_key(articles[story.article_id - 1].link)],
                 )
                 for story in output.stories
             ]
@@ -329,7 +341,7 @@ class StockNewsService:
             for task in [*tasks, *searches.values()]:
                 task.cancel()
             await asyncio.gather(*tasks, *searches.values(), return_exceptions=True)
-        if not any(resolved for _, _, _, resolved in results):
+        if not any(resolved or item.rate_limited for item, _, _, resolved in results):
             raise RuntimeError("No instruments could be verified")
         provider, model = next(((p, m) for _, p, m, _ in results if p), (None, None))
         return Output(
