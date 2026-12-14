@@ -85,7 +85,7 @@ The backend does not decide whether Qdrant or web search is needed.
 - Admin-only and returns `202 Accepted` immediately.
 - `LlmRecordPersistenceService` asynchronously requests a structured draft from Market Pulse `/llm/chat-record`.
 - Java persists the returned title, summary, and labels for the authenticated user, applies the requested public flag, and queues Qdrant upsert.
-- Only the generated summary is stored as record content; the transcript is not stored in the record body.
+- Market Pulse supplies the record body in `summary`. It contains the full visible exchange for up to three user messages and three replies, or a detailed summary for longer chats.
 
 ## Market Pulse Gateway and Service Tokens
 

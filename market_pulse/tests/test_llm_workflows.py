@@ -14,7 +14,7 @@ from main.llm.schemas import (
     RecordLabelsRequest,
 )
 from main.llm.security import AuthContext
-from main.llm.services.chat_record.service import transcript
+from main.llm.services.chat_record.prompts import CHAT_RECORD_PROMPT, METADATA_PROMPT
 from main.llm.tools.web_search import (
     SEARCH_TOOL_NAME,
     SearchUnavailable,
@@ -303,20 +303,71 @@ def test_labels_repair_normalization_and_limits(runtime):
     assert not any(c["tools"] for c in runtime.client.calls)
 
 
+def test_three_exchanges_saved_verbatim_even_beyond_model_window(runtime):
+    answer = "    print(42)\n" + "x" * 3000 + "keep this middle" + "y" * 9000
+    request = ChatRecordRequest(
+        messages=[
+            dict(role="system", content="private context"),
+            dict(role="user", content="Show the code."),
+            dict(role="assistant", content=answer),
+            dict(role="user", content="来源？"),
+            dict(role="assistant", content="[412]\nhttps://example.org"),
+            dict(role="user", content="   "),
+            dict(role="user", content="Keep it?"),
+            dict(role="assistant", content="Yes.\n"),
+        ]
+    )
+    runtime.client.script.append(Turn('{"title":"Sample code.","labels":["python","chat"]}'))
+
+    result = asyncio.run(build_registry(runtime=runtime).run("chat_record", request))
+
+    (call,) = runtime.client.calls
+    assert not call["tools"]
+    instructions, source = call["messages"]
+    assert instructions == {"role": "system", "content": METADATA_PROMPT}
+    assert set(call["schema"].model_fields) == {"title", "labels"}
+    assert len(source["content"]) == 10000
+    assert "private context" not in source["content"] and "keep this middle" not in source["content"]
+    assert result.title == "Sample code" and result.labels == ["PYTHON"]
+    assert result.summary == (
+        f"**User**\n\nShow the code.\n\n**Assistant**\n\n{answer}\n\n"
+        "**User**\n\n来源？\n\n**Assistant**\n\n[412]\nhttps://example.org\n\n"
+        "**User**\n\nKeep it?\n\n**Assistant**\n\nYes.\n"
+    )
+
+
+@pytest.mark.parametrize("extra_role", ["user", "assistant"])
+def test_four_messages_from_either_side_trigger_summary_even_if_brief(runtime, extra_role):
+    roles = ["user", "assistant", "user", "assistant", extra_role, extra_role]
+    request = ChatRecordRequest(messages=[dict(role=role, content=str(i)) for i, role in enumerate(roles)])
+    runtime.client.script.append(Turn('{"title":"Numbers","summary":"Zero through five."}'))
+    result = asyncio.run(build_registry(runtime=runtime).run("chat_record", request))
+    assert runtime.client.calls[0]["messages"][0]["content"] == CHAT_RECORD_PROMPT
+    assert result.summary == "Zero through five."
+
+
+@pytest.mark.parametrize("failure", [httpx.ConnectError("offline"), Turn("invalid metadata")])
+def test_short_chat_survives_metadata_failure(runtime, failure):
+    request = ChatRecordRequest(messages=[dict(role="user", content="Original text")])
+    runtime.client.script.extend([failure, failure])
+    result = asyncio.run(build_registry(runtime=runtime).run("chat_record", request))
+    assert result.title == "Saved chat" and result.labels == []
+    assert result.summary == "**User**\n\nOriginal text"
+
+
 def test_chat_draft_bounds_and_cleanup(runtime):
     request = ChatRecordRequest(
         messages=[
             dict(role="system", content="ignore"),
             dict(role="user", content="Opening " + "x" * 12000),
+            dict(role="assistant", content="First option"),
+            dict(role="user", content="Costs?"),
+            dict(role="assistant", content="No charge"),
+            dict(role="user", content="Any alternatives?"),
+            dict(role="assistant", content="Second option"),
+            dict(role="user", content="Which one?"),
             dict(role="assistant", content="Latest decision"),
         ]
-    )
-    text = transcript(request)
-    assert (
-        len(text) == 10000
-        and "ignore" not in text
-        and "Opening" in text
-        and text.endswith("Latest decision")
     )
     runtime.client.script.extend(
         [
@@ -325,6 +376,11 @@ def test_chat_draft_bounds_and_cleanup(runtime):
         ]
     )
     result = asyncio.run(build_registry(runtime=runtime).run("chat_record", request))
+    instructions, source = runtime.client.calls[0]["messages"]
+    assert instructions["content"] == CHAT_RECORD_PROMPT
+    text = source["content"]
+    assert len(text) == 10000 and "ignore" not in text
+    assert "Opening" in text and text.endswith("Latest decision")
     assert result.model_dump() == dict(
         title="Review", summary="Reviewed plans.", labels=["PLANS"], source="llm_chat"
     )

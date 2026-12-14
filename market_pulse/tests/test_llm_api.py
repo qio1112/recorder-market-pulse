@@ -114,7 +114,7 @@ def test_all_routes_and_aliases(client, runtime):
         [
             Turn("OK"),
             Turn('{"labels":["Apple"]}'),
-            Turn('{"title":"Review","summary":"Reviewed plans.","labels":[]}'),
+            Turn('{"title":"Greeting","labels":[]}'),
             Turn('{"stories":[{"article_id":1,"summary":"New Apple products."}]}'),
             Turn('{"reply":"OK"}'),
             Turn('{"reply":"OK"}'),
@@ -131,7 +131,9 @@ def test_all_routes_and_aliases(client, runtime):
         "/llm/record-labels", json={"maxLabels": 1, "content": "Apple"}, headers=headers()
     )
     assert labels.json() == {"labels": ["APPLE"]}
-    assert client.post("/llm/chat-record", json=CHAT, headers=headers()).json()["source"] == "llm_chat"
+    assert client.post("/llm/chat-record", json=CHAT, headers=headers()).json() == {
+        "title": "Greeting", "summary": "**User**\n\nHi", "labels": [], "source": "llm_chat",
+    }
     assert client.get("/news/symbols").status_code == 401
     assert client.get("/news/symbols", headers=headers()).json() == ["AAPL"]
     news = post_searxng(client, runtime).json()

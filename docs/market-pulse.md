@@ -52,7 +52,7 @@ Each package under `main/llm/services/` contains `config.py`, `prompts.py`, `sch
 | --- | --- |
 | `chat` | Direct replies or a bounded model and tool loop. Returns the answer, actual tool usage, provider and model |
 | `record_labels` | Direct structured output, then uppercase normalization, deduplication and generic label removal |
-| `chat_record` | Summary-only draft using non-system messages with the beginning and end retained on truncation |
+| `chat_record` | Saves short exchanges verbatim and generates a detailed summary for longer conversations |
 | `stock_news` | Resolve instruments, search and filter in Python, then generate an evidence-backed summary |
 | `health` | Probe all enabled models or one selected model for a structured OK response |
 
@@ -62,7 +62,11 @@ Both chat modes lead with the answer. When the evidence supports it, news, analy
 
 Daily news uses the same guidance for original snippets, enriched excerpts and supplemental search. A detailed event typically gets 100–180 words in one paragraph, up to 250 words for complex developments. A brief announcement can take one sentence. These are writing targets. The 1,200-character limit applies to each SearXNG input. The generation budgets and number of calls are unchanged.
 
-Chat-to-record drafts retain decisions, rationale, references and open questions from the available transcript, with Markdown where it helps. Long transcripts still retain only the opening and latest exchanges within the 10,000-character limit.
+**Add Chat As Record** counts nonblank user messages and assistant replies separately. It excludes system messages. With up to three of each (`verbatim_messages_per_role`), Market Pulse copies the original messages in order with Markdown speaker labels. The model generates only the title and labels. If the model is unavailable or returns invalid metadata after retries, the draft keeps the full body with the title `Saved chat` and no generated labels.
+
+A fourth message from either side switches to a detailed summary in the user's language. The prompt asks for the reasoning, figures, corrections, alternatives, exceptions, links and record IDs for each topic. It distinguishes recommendations from decisions and keeps agreed actions and open questions.
+
+Both paths return the record body in `summary`. Model input is limited to 10,000 transcript characters, retaining the opening and most recent exchanges. This limit never truncates the verbatim record body.
 
 Label generation favors specific entities, events and multiword concepts within the existing format limits. Health probes return only the expected JSON object.
 

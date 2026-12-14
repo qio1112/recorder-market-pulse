@@ -75,8 +75,8 @@ There is no prompt, parser, or backup label implementation in Java.
 1. Vue sends visible non-system messages and the requested public flag to `/api/llm/chat-record`.
 2. Spring authorizes the admin, starts `LlmRecordPersistenceService` asynchronously, and returns `202 Accepted`.
 3. The service requests a Pydantic `ChatRecordDraft` from Market Pulse.
-4. Market Pulse excludes system messages and keeps the opening and latest exchanges of long transcripts. It validates the generated title, summary and labels, with source `llm_chat`.
-5. Spring persists a record for the authenticated user using only the generated summary as content.
+4. Market Pulse excludes system and blank messages. With at most three messages from each side it copies the exchange verbatim and requests only a title and labels. Otherwise it requests a [detailed summary](./market-pulse.md#response-detail) with the title and labels.
+5. Spring persists the returned `summary` field as the record body for the authenticated user, with source `llm_chat`.
 6. Spring queues the normal durable Qdrant upsert.
 
 ## Stock-News Summary Record

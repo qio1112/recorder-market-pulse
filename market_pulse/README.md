@@ -17,7 +17,7 @@ Market Pulse serves Recorder through the existing FastAPI process. The Python ru
 | --- | ---: | ---: | --- |
 | Chat | 220 s | 8,000 tokens, 5,000 in forced record mode | Up to five turns and three tool calls |
 | Labels | 52 s | 700 | First 6,000 content characters, normalization and deduplication |
-| Chat draft | 450 s | 5,000 | 10,000 transcript characters with opening and latest exchanges preserved |
+| Chat draft | 450 s | 5,000 | Copy up to three messages per side verbatim, summarize longer chats. Only the model input is limited to 10,000 transcript characters. |
 | Stock news | 45 min per request | 3,000 per symbol | One paragraph and verified source per story |
 | Provider health | 50 s | 512 | Collect results for up to 45 s. Each local probe gets 20 s and each cloud probe gets 25 s. |
 
