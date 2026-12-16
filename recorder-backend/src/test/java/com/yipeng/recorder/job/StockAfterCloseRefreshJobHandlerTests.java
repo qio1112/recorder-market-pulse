@@ -33,6 +33,7 @@ class StockAfterCloseRefreshJobHandlerTests {
                         "MATCH",
                         "MATCH",
                         null,
+                        null,
                         null
                 );
         Map<String, Object> dailyHistoryDetails = Map.of(

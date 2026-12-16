@@ -109,6 +109,10 @@ Update:
 2. Market Pulse retrieves data through `main/data_source`/`main/tasks`.
 3. Spring persists daily history where application queries require relational data.
 
+Daily bars can be provisional. A repeat run compares values so the evening job can replace an intraday snapshot. Identical repeat runs leave the data untouched. When a newer trading date arrives, Spring refreshes the last saved session and appends all newer sessions, including any missed days.
+
+Spring compares up to three saved sessions by date. Only sessions before the previous trading session can trigger a full rewrite. A change greater than 0.1% in any open, high, low or close qualifies. Price corrections of 0.1% or less and volume changes are applied to individual rows. Admin shows the triggering date and changes under **Full rewrite**. Empty, stale or incomplete responses that omit a comparison date leave existing data intact.
+
 Freshness check:
 
 1. Spring asks Market Pulse for the most recent trade date.

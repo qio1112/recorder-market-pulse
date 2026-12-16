@@ -4,6 +4,8 @@ import com.yipeng.recorder.model.StockDailyHistory;
 import com.yipeng.recorder.repository.StockDailyHistoryRepository;
 import com.yipeng.recorder.utils.StockDataConstants;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.mockito.ArgumentCaptor;
 
 import java.math.BigDecimal;
@@ -44,18 +46,20 @@ class StockDailyHistoryServiceTests {
         StockDailyHistory appendLatest = history("APPEND", DAY_1, "99");
         StockDailyHistory replacePrevious = history("REPLACE", DAY_0, "98");
         StockDailyHistory replaceOldLatest = history("REPLACE", DAY_2, "100");
+        StockDailyHistory rewriteEarlier = history("REWRITE", DAY_0, "89");
         StockDailyHistory rewritePrevious = history("REWRITE", DAY_1, "90");
         StockDailyHistory rewriteLatest = history("REWRITE", DAY_2, "91");
 
-        when(repository.findTop2BySymbolOrderByTradeDateDesc("SAME"))
+        when(repository.findTop3BySymbolOrderByTradeDateDesc("SAME"))
                 .thenReturn(List.of(sameLatest, samePrevious));
-        when(repository.findTop2BySymbolOrderByTradeDateDesc("APPEND"))
+        when(repository.findTop3BySymbolOrderByTradeDateDesc("APPEND"))
                 .thenReturn(List.of(appendLatest, appendPrevious));
-        when(repository.findTop2BySymbolOrderByTradeDateDesc("REPLACE"))
+        when(repository.findTop3BySymbolOrderByTradeDateDesc("REPLACE"))
                 .thenReturn(List.of(replaceOldLatest, replacePrevious));
-        when(repository.findTop2BySymbolOrderByTradeDateDesc("REWRITE"))
-                .thenReturn(List.of(rewriteLatest, rewritePrevious));
-        when(repository.deleteBySymbols(anyList())).thenReturn(2);
+        when(repository.findTop3BySymbolOrderByTradeDateDesc("REWRITE"))
+                .thenReturn(List.of(rewriteLatest, rewritePrevious, rewriteEarlier));
+        when(repository.countBySymbol("REWRITE")).thenReturn(3L);
+        when(repository.deleteBySymbols(List.of("REWRITE"))).thenReturn(3);
 
         Map<String, List<StockDailyHistory>> apiHistory = Map.of(
                 "SAME", List.of(samePrevious, sameLatest),
@@ -70,7 +74,11 @@ class StockDailyHistoryServiceTests {
                         history("REPLACE", DAY_1, "99"),
                         history("REPLACE", DAY_2, "101")
                 ),
-                "REWRITE", List.of(history("REWRITE", DAY_1, "95"), history("REWRITE", DAY_2, "96")),
+                "REWRITE", List.of(
+                        history("REWRITE", DAY_0, "94"),
+                        history("REWRITE", DAY_1, "95"),
+                        history("REWRITE", DAY_2, "96")
+                ),
                 "NEW", List.of(history("NEW", DAY_1, "50"), history("NEW", DAY_2, "51"))
         );
 
@@ -88,28 +96,29 @@ class StockDailyHistoryServiceTests {
         assertEquals("REPLACE_LATEST", bySymbol.get("REPLACE").action());
         assertEquals("FULL_REWRITE", bySymbol.get("REWRITE").action());
         assertEquals("NEW_SYMBOL_FULL_INSERT", bySymbol.get("NEW").action());
-        assertEquals(2, bySymbol.get("APPEND").rowsAdded());
+        assertEquals(1, bySymbol.get("APPEND").rowsDeleted());
+        assertEquals(3, bySymbol.get("APPEND").rowsAdded());
         assertEquals("MATCH", bySymbol.get("REPLACE").databasePreviousComparison());
         assertEquals(
                 "O 100->101, H 100->101, L 100->101, C 100->101",
                 bySymbol.get("REPLACE").databaseLatestValueDifference()
         );
         assertNull(bySymbol.get("REPLACE").databasePreviousValueDifference());
-        assertEquals(2, bySymbol.get("REWRITE").rowsDeleted());
-        assertEquals(2, bySymbol.get("REWRITE").rowsAdded());
+        assertEquals(3, bySymbol.get("REWRITE").rowsDeleted());
+        assertEquals(3, bySymbol.get("REWRITE").rowsAdded());
         assertEquals(
                 "O 90->95, H 90->95, L 90->95, C 90->95",
                 bySymbol.get("REWRITE").databasePreviousValueDifference()
         );
         assertEquals(0, bySymbol.get("NEW").databaseRowCount());
         assertEquals(DAY_3, bySymbol.get("APPEND").apiLatestDate());
-        assertEquals(3, result.deletedRows());
-        assertEquals(7, result.addedRows());
+        assertEquals(5, result.deletedRows());
+        assertEquals(9, result.addedRows());
 
         @SuppressWarnings("unchecked")
         ArgumentCaptor<Collection<StockDailyHistory>> savedHistory = ArgumentCaptor.forClass(Collection.class);
         verify(repository).saveAll(savedHistory.capture());
-        assertEquals(7, savedHistory.getValue().size());
+        assertEquals(9, savedHistory.getValue().size());
         org.mockito.InOrder writeOrder = inOrder(repository);
         writeOrder.verify(repository).deleteAll(anyList());
         writeOrder.verify(repository).deleteBySymbols(anyList());
@@ -122,7 +131,7 @@ class StockDailyHistoryServiceTests {
         StockDailyHistoryRepository repository = mock(StockDailyHistoryRepository.class);
         StockDailyHistoryService service = createService(repository);
         when(repository.findAllSymbols()).thenReturn(List.of("STALE"));
-        when(repository.findTop2BySymbolOrderByTradeDateDesc("STALE")).thenReturn(List.of(
+        when(repository.findTop3BySymbolOrderByTradeDateDesc("STALE")).thenReturn(List.of(
                 history("STALE", DAY_3, "103"),
                 history("STALE", DAY_2, "102")
         ));
@@ -148,7 +157,7 @@ class StockDailyHistoryServiceTests {
         StockDailyHistoryRepository repository = mock(StockDailyHistoryRepository.class);
         StockDailyHistoryService service = createService(repository);
         when(repository.findAllSymbols()).thenReturn(List.of("INCOMPLETE"));
-        when(repository.findTop2BySymbolOrderByTradeDateDesc("INCOMPLETE")).thenReturn(List.of(
+        when(repository.findTop3BySymbolOrderByTradeDateDesc("INCOMPLETE")).thenReturn(List.of(
                 history("INCOMPLETE", DAY_2, "102"),
                 history("INCOMPLETE", DAY_0, "100")
         ));
@@ -173,38 +182,85 @@ class StockDailyHistoryServiceTests {
     }
 
     @Test
-    void flushesReplacementDeleteBeforeInsertingSameSymbolAndDate() {
+    void skipsWhenTheOlderComparisonDateIsMissingEvenIfBothNewerRowsMatch() {
         StockDailyHistoryRepository repository = mock(StockDailyHistoryRepository.class);
-        StockDailyHistoryService service = createService(repository);
-        StockDailyHistory previous = history("REPLACE", DAY_1, "99");
-        StockDailyHistory existingLatest = history("REPLACE", DAY_2, "100");
-        when(repository.findAllSymbols()).thenReturn(List.of("REPLACE"));
-        when(repository.findTop2BySymbolOrderByTradeDateDesc("REPLACE"))
-                .thenReturn(List.of(existingLatest, previous));
-        when(repository.countBySymbol("REPLACE")).thenReturn(2L);
+        StockDailyHistory earlier = history("SHORT", DAY_0, "98");
+        StockDailyHistory previous = history("SHORT", DAY_1, "99");
+        StockDailyHistory today = history("SHORT", DAY_2, "100");
+        when(repository.findAllSymbols()).thenReturn(List.of("SHORT"));
+        when(repository.findTop3BySymbolOrderByTradeDateDesc("SHORT")).thenReturn(List.of(today, previous, earlier));
 
-        StockDailyHistoryService.StockDailyHistoryUpdateResult result =
-                service.updateStockDailyHistoryDatabase(Map.of(
-                        "REPLACE",
-                        List.of(previous, history("REPLACE", DAY_2, "101"))
-                ));
+        var result = createService(repository).updateStockDailyHistoryDatabase(Map.of("SHORT", List.of(
+                previous, today, history("SHORT", DAY_3, "101")
+        )));
 
-        assertEquals("REPLACE_LATEST", result.symbols().get(0).action());
-        org.mockito.InOrder writeOrder = inOrder(repository);
-        writeOrder.verify(repository).deleteAll(anyList());
-        writeOrder.verify(repository).flush();
-        writeOrder.verify(repository).saveAll(anyList());
+        assertEquals("INCOMPLETE_API_NO_CHANGE", result.symbols().get(0).action());
+        verify(repository, never()).deleteAll(anyList());
+        verify(repository, never()).deleteBySymbols(anyList());
+        verify(repository, never()).saveAll(anyList());
+    }
+
+    @Test
+    void finalizesSingleSavedSessionAndAppendsMissedDaysInDateOrderOnce() {
+        StockDailyHistoryRepository repository = mock(StockDailyHistoryRepository.class);
+        StockDailyHistory saved = history("GAP", DAY_1, "95");
+        StockDailyHistory corrected = history("GAP", DAY_1, "100");
+        StockDailyHistory missed = history("GAP", DAY_2, "101");
+        StockDailyHistory latest = history("GAP", DAY_3, "102");
+        when(repository.findAllSymbols()).thenReturn(List.of("GAP"));
+        when(repository.findTop3BySymbolOrderByTradeDateDesc("GAP")).thenReturn(List.of(saved));
+        when(repository.countBySymbol("GAP")).thenReturn(1L);
+
+        var result = createService(repository).updateStockDailyHistoryDatabase(Map.of("GAP", List.of(
+                latest, history("GAP", DAY_1, "98"), missed, corrected
+        )));
+
+        assertEquals("REFRESH_RECENT", result.symbols().get(0).action());
+        assertEquals(3, result.symbols().get(0).apiRowCount());
+        verify(repository).deleteAll(List.of(saved));
+        verify(repository).saveAll(List.of(corrected, missed, latest));
         verify(repository, never()).deleteBySymbols(anyList());
     }
 
     @Test
-    void refreshesRecentRowsInsteadOfFullRewriteWhenPriceDifferencesAreWithinPointTwoPercent() {
+    void eveningRunReplacesIntradayBarAndAnIdenticalRerunDoesNotWriteAgain() {
+        StockDailyHistoryRepository repository = mock(StockDailyHistoryRepository.class);
+        StockDailyHistoryService service = createService(repository);
+        StockDailyHistory earlier = history("REPLACE", DAY_0, "98");
+        StockDailyHistory previous = history("REPLACE", DAY_1, "99");
+        StockDailyHistory intraday = history("REPLACE", DAY_2, "100", "101", "99", "100", 12000L);
+        StockDailyHistory evening = history("REPLACE", DAY_2, "100", "104", "98", "103", 35000L);
+        when(repository.findAllSymbols()).thenReturn(List.of("REPLACE"));
+        when(repository.findTop3BySymbolOrderByTradeDateDesc("REPLACE"))
+                .thenReturn(List.of(intraday, previous, earlier))
+                .thenReturn(List.of(evening, previous, earlier));
+        when(repository.countBySymbol("REPLACE")).thenReturn(3L);
+        var api = Map.of("REPLACE", List.of(earlier, previous, evening));
+
+        var result = service.updateStockDailyHistoryDatabase(api);
+        var repeat = service.updateStockDailyHistoryDatabase(api);
+
+        assertEquals("REPLACE_LATEST", result.symbols().get(0).action());
+        assertEquals(1, result.deletedRows());
+        assertEquals(1, result.addedRows());
+        assertEquals("NO_CHANGE", repeat.symbols().get(0).action());
+        assertEquals(0, repeat.deletedRows());
+        assertEquals(0, repeat.addedRows());
+        org.mockito.InOrder writeOrder = inOrder(repository);
+        writeOrder.verify(repository).deleteAll(List.of(intraday));
+        writeOrder.verify(repository).flush();
+        writeOrder.verify(repository).saveAll(List.of(evening));
+        verify(repository, never()).deleteBySymbols(anyList());
+    }
+
+    @Test
+    void refreshesRowsWhenOlderPriceDifferenceIsExactlyPointOnePercent() {
         StockDailyHistoryRepository repository = mock(StockDailyHistoryRepository.class);
         StockDailyHistoryService service = createService(repository);
         StockDailyHistory previous = history("TOLERANT", DAY_1, "100");
         StockDailyHistory latest = history("TOLERANT", DAY_2, "200");
         when(repository.findAllSymbols()).thenReturn(List.of("TOLERANT"));
-        when(repository.findTop2BySymbolOrderByTradeDateDesc("TOLERANT"))
+        when(repository.findTop3BySymbolOrderByTradeDateDesc("TOLERANT"))
                 .thenReturn(List.of(latest, previous));
         when(repository.countBySymbol("TOLERANT")).thenReturn(100L);
 
@@ -212,8 +268,8 @@ class StockDailyHistoryServiceTests {
                 service.updateStockDailyHistoryDatabase(Map.of(
                         "TOLERANT",
                         List.of(
-                                history("TOLERANT", DAY_1, "100.2", 150L),
-                                history("TOLERANT", DAY_2, "200.4", 150L),
+                                history("TOLERANT", DAY_1, "100.1", 150L),
+                                history("TOLERANT", DAY_2, "205", 150L),
                                 history("TOLERANT", DAY_3, "203")
                         )
                 ));
@@ -228,13 +284,13 @@ class StockDailyHistoryServiceTests {
     }
 
     @Test
-    void performsFullRewriteWhenAnyRecentPriceDifferenceExceedsPointTwoPercent() {
+    void performsFullRewriteWhenOneOlderPriceMovesJustOverPointOnePercent() {
         StockDailyHistoryRepository repository = mock(StockDailyHistoryRepository.class);
         StockDailyHistoryService service = createService(repository);
-        StockDailyHistory previous = history("LARGE", DAY_1, "99");
+        StockDailyHistory previous = history("LARGE", DAY_1, "100", "101", "99", "100", 100L);
         StockDailyHistory latest = history("LARGE", DAY_2, "100");
         when(repository.findAllSymbols()).thenReturn(List.of("LARGE"));
-        when(repository.findTop2BySymbolOrderByTradeDateDesc("LARGE"))
+        when(repository.findTop3BySymbolOrderByTradeDateDesc("LARGE"))
                 .thenReturn(List.of(latest, previous));
         when(repository.countBySymbol("LARGE")).thenReturn(100L);
         when(repository.deleteBySymbols(List.of("LARGE"))).thenReturn(100);
@@ -243,8 +299,8 @@ class StockDailyHistoryServiceTests {
                 service.updateStockDailyHistoryDatabase(Map.of(
                         "LARGE",
                         List.of(
-                                previous,
-                                history("LARGE", DAY_2, "100.1", "100.1", "100.1", "100.21", 100L),
+                                history("LARGE", DAY_1, "100", "101", "99", "100.1001", 100L),
+                                latest,
                                 history("LARGE", DAY_3, "102")
                         )
                 ));
@@ -253,6 +309,96 @@ class StockDailyHistoryServiceTests {
         assertEquals(100, result.deletedRows());
         verify(repository).deleteBySymbols(List.of("LARGE"));
         verify(repository, never()).deleteAll(anyList());
+    }
+
+    @ParameterizedTest
+    @CsvSource({
+            "AMD, 410.95, 426.25, 403.6879, 412.3485, 23622400, 410.59, 403.69, 415.79, 23890700",
+            "AVGO, 351.97, 359.22, 345.0643, 347.6607, 31255350, 352.44, 349.71, 349.95, 32860700"
+    })
+    void correctsProvisionalSessionOnNextTradingDayOrRepeatRun(
+            String symbol, String open, String high, String low, String close, long volume,
+            String finalOpen, String finalLow, String finalClose, long finalVolume
+    ) {
+        StockDailyHistory older = history(symbol, DAY_0, "400");
+        StockDailyHistory provisional = history(symbol, DAY_1, open, high, low, close, volume);
+        StockDailyHistory finalized = history(symbol, DAY_1, finalOpen, high, finalLow, finalClose, finalVolume);
+        StockDailyHistory today = history(symbol, DAY_2, finalClose);
+        Map<String, List<StockDailyHistory>> api = Map.of(symbol, List.of(older, finalized, today));
+
+        // First run after the weekend. Friday's correction and Monday's new row are both written.
+        StockDailyHistoryRepository firstRun = mock(StockDailyHistoryRepository.class);
+        when(firstRun.findAllSymbols()).thenReturn(List.of(symbol));
+        when(firstRun.countBySymbol(symbol)).thenReturn(2L);
+        when(firstRun.findTop3BySymbolOrderByTradeDateDesc(symbol)).thenReturn(List.of(provisional, older));
+        var first = createService(firstRun).updateStockDailyHistoryDatabase(api);
+        assertEquals("REFRESH_RECENT", first.symbols().get(0).action());
+        assertNull(first.symbols().get(0).fullRewriteReason());
+        assertEquals(1, first.deletedRows());
+        assertEquals(2, first.addedRows());
+        verify(firstRun).deleteAll(List.of(provisional));
+        verify(firstRun).saveAll(List.of(finalized, today));
+        verify(firstRun, never()).deleteBySymbols(anyList());
+
+        // If Friday's correction only arrives on the second run, Monday already exists.
+        StockDailyHistoryRepository repeatRun = mock(StockDailyHistoryRepository.class);
+        when(repeatRun.findAllSymbols()).thenReturn(List.of(symbol));
+        when(repeatRun.countBySymbol(symbol)).thenReturn(3L);
+        when(repeatRun.findTop3BySymbolOrderByTradeDateDesc(symbol)).thenReturn(List.of(today, provisional, older));
+        var repeat = createService(repeatRun).updateStockDailyHistoryDatabase(api);
+        assertEquals("REFRESH_RECENT", repeat.symbols().get(0).action());
+        assertEquals(1, repeat.deletedRows());
+        assertEquals(1, repeat.addedRows());
+        verify(repeatRun).deleteAll(List.of(provisional));
+        verify(repeatRun).saveAll(List.of(finalized));
+        verify(repeatRun, never()).deleteBySymbols(anyList());
+    }
+
+    @Test
+    void detectsDividendOnEarlierSessionEvenWhenBothLatestSessionsMatch() {
+        StockDailyHistoryRepository repository = mock(StockDailyHistoryRepository.class);
+        StockDailyHistory earlier = history("TLT", DAY_0, "82.37", "82.81", "82.17", "82.24", 48998300L);
+        StockDailyHistory adjusted = history("TLT", DAY_0, "82.0416", "82.4798", "81.8424", "81.9121", 48998300L);
+        StockDailyHistory previous = history("TLT", DAY_1, "81.4938", "81.6133", "80.9061", "80.946", 37456600L);
+        StockDailyHistory today = history("TLT", DAY_2, "81.03");
+        when(repository.findAllSymbols()).thenReturn(List.of("TLT"));
+        when(repository.findTop3BySymbolOrderByTradeDateDesc("TLT")).thenReturn(List.of(today, previous, earlier));
+        when(repository.countBySymbol("TLT")).thenReturn(3L);
+        when(repository.deleteBySymbols(List.of("TLT"))).thenReturn(3);
+
+        var result = createService(repository).updateStockDailyHistoryDatabase(
+                Map.of("TLT", List.of(adjusted, previous, today))
+        );
+
+        assertEquals("FULL_REWRITE", result.symbols().get(0).action());
+        assertEquals(
+                DAY_0 + " · O 82.37->82.0416, H 82.81->82.4798, L 82.17->81.8424, C 82.24->81.9121",
+                result.symbols().get(0).fullRewriteReason()
+        );
+        assertEquals(3, result.deletedRows());
+        verify(repository).deleteBySymbols(List.of("TLT"));
+        verify(repository, never()).deleteAll(anyList());
+        verify(repository).saveAll(List.of(adjusted, previous, today));
+    }
+
+    @Test
+    void olderVolumeOnlyCorrectionKeepsHistoryAndReplacesOnlyTheChangedRow() {
+        StockDailyHistoryRepository repository = mock(StockDailyHistoryRepository.class);
+        StockDailyHistory earlier = history("VOLUME", DAY_0, "100", 100L);
+        StockDailyHistory revised = history("VOLUME", DAY_0, "100", 200L);
+        StockDailyHistory previous = history("VOLUME", DAY_1, "101");
+        StockDailyHistory today = history("VOLUME", DAY_2, "102");
+        when(repository.findAllSymbols()).thenReturn(List.of("VOLUME"));
+        when(repository.findTop3BySymbolOrderByTradeDateDesc("VOLUME")).thenReturn(List.of(today, previous, earlier));
+
+        var result = createService(repository).updateStockDailyHistoryDatabase(
+                Map.of("VOLUME", List.of(revised, previous, today))
+        );
+
+        assertEquals("REFRESH_RECENT", result.symbols().get(0).action());
+        verify(repository).deleteAll(List.of(earlier));
+        verify(repository).saveAll(List.of(revised));
+        verify(repository, never()).deleteBySymbols(anyList());
     }
 
     private StockDailyHistory history(String symbol, LocalDate date, String close) {

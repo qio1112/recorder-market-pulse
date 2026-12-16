@@ -254,10 +254,11 @@
                               :key="symbolDetail.symbol"
                             >
                               <td><strong>{{ symbolDetail.symbol }}</strong></td>
-                              <td>
+                              <td :class="{ 'comparison-cell': symbolDetail.fullRewriteReason }">
                                 <span :class="['symbol-action', stockActionClass(symbolDetail.action)]">
                                   {{ formatStockAction(symbolDetail.action) }}
                                 </span>
+                                <small v-if="symbolDetail.fullRewriteReason">{{ symbolDetail.fullRewriteReason }}</small>
                               </td>
                               <td>{{ symbolDetail.databaseLatestDate || '-' }}</td>
                               <td>{{ symbolDetail.apiLatestDate || '-' }}</td>

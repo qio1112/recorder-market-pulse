@@ -56,8 +56,9 @@ public interface StockDailyHistoryRepository extends JpaRepository<StockDailyHis
     // find the most recent data of the symbol
     StockDailyHistory findTopBySymbolOrderByTradeDateDesc(String symbol);
 
-    // fine the most recent two days of data of the symbol
     List<StockDailyHistory> findTop2BySymbolOrderByTradeDateDesc(String symbol);
+
+    List<StockDailyHistory> findTop3BySymbolOrderByTradeDateDesc(String symbol);
 
     long countBySymbol(String symbol);
 

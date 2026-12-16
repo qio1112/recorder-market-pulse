@@ -12,11 +12,11 @@ import org.springframework.stereotype.Service;
 import java.math.BigDecimal;
 import java.time.LocalDate;
 import java.util.ArrayList;
-import java.util.HashMap;
+import java.util.Collections;
 import java.util.HashSet;
-import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.NavigableMap;
 import java.util.Objects;
 import java.util.Set;
 import java.util.TreeMap;
@@ -110,90 +110,33 @@ public class StockDailyHistoryService {
             Map<String, List<StockDailyHistory>> stockHistoryBySymbolFromApi
     ) {
         databaseLockService.acquireLock(StockDataConstants.DAILY_HISTORY_UPDATE_LOCK);
-        Map<String, List<StockDailyHistory>> normalizedApiHistory = normalizeApiHistory(stockHistoryBySymbolFromApi);
-        List<String> symbols = normalizedApiHistory.keySet().stream().sorted().toList();
-        Map<String, List<StockDailyHistory>> stockHistoryToAddBySymbol = new HashMap<>();
+        List<StockDailyHistory> stockHistoryToAdd = new ArrayList<>();
         List<StockDailyHistory> stockHistoryToBeDeletedFromDB = new ArrayList<>();
-        Map<String, String> actionBySymbol = new HashMap<>();
-        Map<String, List<StockDailyHistory>> latestHistoryForEachSymbolFromDB = new HashMap<>();
         List<String> symbolsNeedFullRewrite = new ArrayList<>();
+        List<SymbolUpdateDetail> symbolUpdates = new ArrayList<>();
 
-        Set<String> existingSymbolsFromDB = new HashSet<>(this.stockDailyHistoryRepository.findAllSymbols());
-        for (String symbol : symbols) {
-            List<StockDailyHistory> apiHistory = normalizedApiHistory.get(symbol);
-            if (apiHistory.isEmpty()) {
-                actionBySymbol.put(symbol, EMPTY_API_NO_CHANGE);
-                continue;
-            }
-
-            if (!existingSymbolsFromDB.contains(symbol)) {
-                actionBySymbol.put(symbol, NEW_SYMBOL_FULL_INSERT);
-                stockHistoryToAddBySymbol.put(symbol, apiHistory);
-                continue;
-            }
-
-            List<StockDailyHistory> databaseHistory =
-                    this.stockDailyHistoryRepository.findTop2BySymbolOrderByTradeDateDesc(symbol);
-            latestHistoryForEachSymbolFromDB.put(symbol, databaseHistory);
-            if (databaseHistory.isEmpty()) {
-                actionBySymbol.put(symbol, FULL_REWRITE);
+        Set<String> existingSymbols = new HashSet<>(stockDailyHistoryRepository.findAllSymbols());
+        for (String symbol : stockHistoryBySymbolFromApi.keySet().stream().sorted().toList()) {
+            NavigableMap<LocalDate, StockDailyHistory> apiHistory =
+                    normalizeApiHistory(symbol, stockHistoryBySymbolFromApi.get(symbol));
+            boolean existing = existingSymbols.contains(symbol);
+            List<StockDailyHistory> databaseHistory = existing && !apiHistory.isEmpty()
+                    ? stockDailyHistoryRepository.findTop3BySymbolOrderByTradeDateDesc(symbol)
+                    : List.of();
+            HistoryUpdate update = planUpdate(databaseHistory, apiHistory);
+            if (FULL_REWRITE.equals(update.action())) {
                 symbolsNeedFullRewrite.add(symbol);
-                stockHistoryToAddBySymbol.put(symbol, apiHistory);
-                continue;
             }
-
-            String action = determineUpdateAction(databaseHistory, apiHistory);
-            actionBySymbol.put(symbol, action);
-            StockDailyHistory latestDatabaseHistory = databaseHistory.get(0);
-            if (APPEND_LATEST.equals(action)) {
-                List<StockDailyHistory> newerApiHistory = apiHistory.stream()
-                        .filter(history -> history.getTradeDate().isAfter(latestDatabaseHistory.getTradeDate()))
-                        .toList();
-                stockHistoryToAddBySymbol.put(symbol, newerApiHistory);
-            } else if (REPLACE_LATEST.equals(action)) {
-                StockDailyHistory replacement = historyByDate(apiHistory).get(latestDatabaseHistory.getTradeDate());
-                stockHistoryToBeDeletedFromDB.add(latestDatabaseHistory);
-                stockHistoryToAddBySymbol.put(symbol, List.of(replacement));
-            } else if (REFRESH_RECENT.equals(action)) {
-                Map<LocalDate, StockDailyHistory> apiHistoryByDate = historyByDate(apiHistory);
-                TreeMap<LocalDate, StockDailyHistory> recentAndNewerApiHistory = new TreeMap<>();
-                databaseHistory.stream()
-                        .filter(databaseRow -> {
-                            StockDailyHistory apiRow = apiHistoryByDate.get(databaseRow.getTradeDate());
-                            return apiRow != null && !databaseRow.equalsByValue(apiRow);
-                        })
-                        .forEach(databaseRow -> {
-                            stockHistoryToBeDeletedFromDB.add(databaseRow);
-                            recentAndNewerApiHistory.put(
-                                    databaseRow.getTradeDate(),
-                                    apiHistoryByDate.get(databaseRow.getTradeDate())
-                            );
-                        });
-                apiHistory.stream()
-                        .filter(history -> history.getTradeDate().isAfter(latestDatabaseHistory.getTradeDate()))
-                        .forEach(history -> recentAndNewerApiHistory.put(history.getTradeDate(), history));
-                stockHistoryToAddBySymbol.put(symbol, new ArrayList<>(recentAndNewerApiHistory.values()));
-            } else if (FULL_REWRITE.equals(action)) {
-                symbolsNeedFullRewrite.add(symbol);
-                stockHistoryToAddBySymbol.put(symbol, apiHistory);
-            }
+            stockHistoryToBeDeletedFromDB.addAll(update.rowsToReplace());
+            stockHistoryToAdd.addAll(update.rowsToSave());
+            long databaseRowCount = existing ? stockDailyHistoryRepository.countBySymbol(symbol) : 0;
+            SymbolUpdateDetail detail = buildSymbolUpdateDetail(
+                    symbol, update, databaseHistory, apiHistory, databaseRowCount
+            );
+            symbolUpdates.add(detail);
+            logSymbolUpdate(detail);
         }
 
-        List<SymbolUpdateDetail> symbolUpdates = symbols.stream()
-                .map(symbol -> buildSymbolUpdateDetail(
-                        symbol,
-                        actionBySymbol.get(symbol),
-                        latestHistoryForEachSymbolFromDB.getOrDefault(symbol, List.of()),
-                        normalizedApiHistory.get(symbol),
-                        existingSymbolsFromDB.contains(symbol),
-                        stockHistoryToAddBySymbol.getOrDefault(symbol, List.of()).size()
-                ))
-                .toList();
-        symbolUpdates.forEach(this::logSymbolUpdate);
-
-        List<StockDailyHistory> stockHistoryToAdd = stockHistoryToAddBySymbol.values().stream()
-                .flatMap(List::stream)
-                .toList();
         long numDeletedRecords = stockHistoryToBeDeletedFromDB.size();
         if (!stockHistoryToBeDeletedFromDB.isEmpty()) {
             this.stockDailyHistoryRepository.deleteAll(stockHistoryToBeDeletedFromDB);
@@ -220,72 +163,75 @@ public class StockDailyHistoryService {
         return new StockDailyHistoryUpdateResult(numDeletedRecords, stockHistoryToAdd.size(), symbolUpdates);
     }
 
-    private String determineUpdateAction(
-            List<StockDailyHistory> databaseHistory,
-            List<StockDailyHistory> apiHistory
+    private record HistoryUpdate(
+            String action,
+            List<StockDailyHistory> rowsToReplace,
+            List<StockDailyHistory> rowsToSave,
+            String fullRewriteReason
     ) {
-        StockDailyHistory latestDatabaseHistory = databaseHistory.get(0);
-        StockDailyHistory previousDatabaseHistory = databaseHistory.size() > 1 ? databaseHistory.get(1) : null;
-        StockDailyHistory latestApiHistory = apiHistory.get(apiHistory.size() - 1);
-
-        if (latestApiHistory.getTradeDate().isBefore(latestDatabaseHistory.getTradeDate())) {
-            return STALE_API_NO_CHANGE;
+        HistoryUpdate(String action, List<StockDailyHistory> rowsToReplace, List<StockDailyHistory> rowsToSave) {
+            this(action, rowsToReplace, rowsToSave, null);
         }
 
-        Map<LocalDate, StockDailyHistory> apiHistoryByDate = historyByDate(apiHistory);
-        StockDailyHistory apiOnDatabaseLatestDate = apiHistoryByDate.get(latestDatabaseHistory.getTradeDate());
-        StockDailyHistory apiOnDatabasePreviousDate = previousDatabaseHistory == null
-                ? null
-                : apiHistoryByDate.get(previousDatabaseHistory.getTradeDate());
-        if (apiOnDatabaseLatestDate == null
-                || (previousDatabaseHistory != null && apiOnDatabasePreviousDate == null)) {
-            return INCOMPLETE_API_NO_CHANGE;
+        static HistoryUpdate skip(String action) {
+            return new HistoryUpdate(action, List.of(), List.of());
         }
-
-        boolean latestMatches = latestDatabaseHistory.equalsByValue(apiOnDatabaseLatestDate);
-        boolean previousMatches = previousDatabaseHistory == null
-                || previousDatabaseHistory.equalsByValue(apiOnDatabasePreviousDate);
-
-        if (latestApiHistory.getTradeDate().isAfter(latestDatabaseHistory.getTradeDate())) {
-            if (latestMatches && previousMatches) {
-                return APPEND_LATEST;
-            }
-            return mismatchedRecentPricesWithinTolerance(
-                    latestDatabaseHistory,
-                    apiOnDatabaseLatestDate,
-                    latestMatches,
-                    previousDatabaseHistory,
-                    apiOnDatabasePreviousDate,
-                    previousMatches
-            ) ? REFRESH_RECENT : FULL_REWRITE;
-        }
-        if (latestMatches && previousMatches) {
-            return NO_CHANGE;
-        }
-        if (!latestMatches && previousMatches) {
-            return REPLACE_LATEST;
-        }
-        return mismatchedRecentPricesWithinTolerance(
-                latestDatabaseHistory,
-                apiOnDatabaseLatestDate,
-                latestMatches,
-                previousDatabaseHistory,
-                apiOnDatabasePreviousDate,
-                previousMatches
-        ) ? REFRESH_RECENT : FULL_REWRITE;
     }
 
-    private boolean mismatchedRecentPricesWithinTolerance(
-            StockDailyHistory latestDatabaseHistory,
-            StockDailyHistory apiOnDatabaseLatestDate,
-            boolean latestMatches,
-            StockDailyHistory previousDatabaseHistory,
-            StockDailyHistory apiOnDatabasePreviousDate,
-            boolean previousMatches
+    private HistoryUpdate planUpdate(
+            List<StockDailyHistory> databaseHistory,
+            NavigableMap<LocalDate, StockDailyHistory> apiHistory
     ) {
-        return (latestMatches || pricesWithinRecentTolerance(latestDatabaseHistory, apiOnDatabaseLatestDate))
-                && (previousMatches
-                        || pricesWithinRecentTolerance(previousDatabaseHistory, apiOnDatabasePreviousDate));
+        if (apiHistory.isEmpty()) {
+            return HistoryUpdate.skip(EMPTY_API_NO_CHANGE);
+        }
+        if (databaseHistory.isEmpty()) {
+            return new HistoryUpdate(NEW_SYMBOL_FULL_INSERT, List.of(), List.copyOf(apiHistory.values()));
+        }
+
+        LocalDate latestSaved = databaseHistory.get(0).getTradeDate();
+        if (apiHistory.lastKey().isBefore(latestSaved)) {
+            return HistoryUpdate.skip(STALE_API_NO_CHANGE);
+        }
+        if (databaseHistory.stream().anyMatch(row -> !apiHistory.containsKey(row.getTradeDate()))) {
+            return HistoryUpdate.skip(INCOMPLETE_API_NO_CHANGE);
+        }
+
+        // The evening run can correct an intraday snapshot. On a repeat run the
+        // previous session is one row further back than on the first run of the day.
+        boolean advancing = apiHistory.lastKey().isAfter(latestSaved);
+        LocalDate previousSession = advancing || databaseHistory.size() == 1
+                ? latestSaved
+                : databaseHistory.get(1).getTradeDate();
+        List<StockDailyHistory> replacements = new ArrayList<>();
+        List<StockDailyHistory> rowsToSave = new ArrayList<>();
+        boolean corrected = false;
+        for (StockDailyHistory saved : databaseHistory) {
+            LocalDate date = saved.getTradeDate();
+            StockDailyHistory incoming = apiHistory.get(date);
+            boolean changed = !saved.equalsByValue(incoming);
+            if (changed && date.isBefore(previousSession) && !pricesWithinRecentTolerance(saved, incoming)) {
+                String reason = date + " · " + describeValueDifference(saved, apiHistory);
+                return new HistoryUpdate(FULL_REWRITE, List.of(), List.copyOf(apiHistory.values()), reason);
+            }
+            if (changed || (advancing && date.equals(latestSaved))) {
+                corrected |= changed;
+                replacements.add(saved);
+                rowsToSave.add(incoming);
+            }
+        }
+
+        // Database comparisons run newest first. Persist the replacements and new bars in date order.
+        Collections.reverse(rowsToSave);
+        rowsToSave.addAll(apiHistory.tailMap(latestSaved, false).values());
+        if (advancing) {
+            return new HistoryUpdate(corrected ? REFRESH_RECENT : APPEND_LATEST, replacements, rowsToSave);
+        }
+        if (replacements.isEmpty()) {
+            return HistoryUpdate.skip(NO_CHANGE);
+        }
+        boolean latestOnly = replacements.size() == 1 && replacements.get(0).getTradeDate().equals(latestSaved);
+        return new HistoryUpdate(latestOnly ? REPLACE_LATEST : REFRESH_RECENT, replacements, rowsToSave);
     }
 
     private boolean pricesWithinRecentTolerance(
@@ -315,80 +261,50 @@ public class StockDailyHistoryService {
         return databaseValue.subtract(apiValue).abs().compareTo(allowedDifference) <= 0;
     }
 
-    private Map<String, List<StockDailyHistory>> normalizeApiHistory(
-            Map<String, List<StockDailyHistory>> stockHistoryBySymbolFromApi
+    private NavigableMap<LocalDate, StockDailyHistory> normalizeApiHistory(
+            String symbol, List<StockDailyHistory> history
     ) {
-        Map<String, List<StockDailyHistory>> normalized = new LinkedHashMap<>();
-        stockHistoryBySymbolFromApi.entrySet().stream()
-                .sorted(Map.Entry.comparingByKey())
-                .forEach(entry -> {
-                    TreeMap<LocalDate, StockDailyHistory> historyByDate = new TreeMap<>();
-                    List<StockDailyHistory> history = entry.getValue() == null ? List.of() : entry.getValue();
-                    history.stream()
-                            .filter(item -> item != null && item.getTradeDate() != null)
-                            .forEach(item -> historyByDate.put(item.getTradeDate(), item));
-                    if (historyByDate.size() != history.size()) {
-                        logger.warn(
-                                "Normalized stock daily history for symbol={}: inputRows={}, usableUniqueDateRows={}",
-                                entry.getKey(),
-                                history.size(),
-                                historyByDate.size()
-                        );
-                    }
-                    normalized.put(entry.getKey(), new ArrayList<>(historyByDate.values()));
-                });
-        return normalized;
-    }
-
-    private Map<LocalDate, StockDailyHistory> historyByDate(List<StockDailyHistory> history) {
-        return history.stream().collect(Collectors.toMap(
-                StockDailyHistory::getTradeDate,
-                item -> item,
-                (first, second) -> second,
-                TreeMap::new
-        ));
+        NavigableMap<LocalDate, StockDailyHistory> byDate = new TreeMap<>();
+        if (history != null) {
+            history.stream()
+                    .filter(item -> item != null && item.getTradeDate() != null)
+                    .forEach(item -> byDate.put(item.getTradeDate(), item));
+            if (byDate.size() != history.size()) {
+                logger.warn(
+                        "Normalized stock daily history for symbol={}: inputRows={}, usableUniqueDateRows={}",
+                        symbol, history.size(), byDate.size()
+                );
+            }
+        }
+        return byDate;
     }
 
     private SymbolUpdateDetail buildSymbolUpdateDetail(
             String symbol,
-            String action,
+            HistoryUpdate update,
             List<StockDailyHistory> latestHistoryFromDB,
-            List<StockDailyHistory> historyFromApi,
-            boolean existedInDatabase,
-            int rowsAdded
+            NavigableMap<LocalDate, StockDailyHistory> apiHistory,
+            long databaseRowCount
     ) {
         StockDailyHistory latestFromDB = latestHistoryFromDB.isEmpty() ? null : latestHistoryFromDB.get(0);
         StockDailyHistory previousFromDB = latestHistoryFromDB.size() > 1 ? latestHistoryFromDB.get(1) : null;
-        StockDailyHistory latestFromApi = historyFromApi.isEmpty() ? null : historyFromApi.get(historyFromApi.size() - 1);
-        StockDailyHistory previousFromApi = historyFromApi.size() > 1 ? historyFromApi.get(historyFromApi.size() - 2) : null;
-        long databaseRowCount = existedInDatabase ? stockDailyHistoryRepository.countBySymbol(symbol) : 0;
-        Map<LocalDate, StockDailyHistory> apiHistoryByDate = historyByDate(historyFromApi);
-        long rowsDeleted = switch (action) {
-            case REPLACE_LATEST -> 1;
-            case REFRESH_RECENT -> latestHistoryFromDB.stream()
-                    .filter(databaseRow -> {
-                        StockDailyHistory apiRow = apiHistoryByDate.get(databaseRow.getTradeDate());
-                        return apiRow != null && !databaseRow.equalsByValue(apiRow);
-                    })
-                    .count();
-            case FULL_REWRITE -> databaseRowCount;
-            default -> 0;
-        };
+        LocalDate latestApiDate = apiHistory.isEmpty() ? null : apiHistory.lastKey();
         return new SymbolUpdateDetail(
                 symbol,
-                action,
+                update.action(),
                 tradeDate(latestFromDB),
-                tradeDate(latestFromApi),
+                latestApiDate,
                 tradeDate(previousFromDB),
-                tradeDate(previousFromApi),
+                latestApiDate == null ? null : apiHistory.lowerKey(latestApiDate),
                 databaseRowCount,
-                historyFromApi.size(),
-                rowsDeleted,
-                rowsAdded,
-                compareDatabaseDate(latestFromDB, apiHistoryByDate),
-                compareDatabaseDate(previousFromDB, apiHistoryByDate),
-                describeValueDifference(latestFromDB, apiHistoryByDate),
-                describeValueDifference(previousFromDB, apiHistoryByDate)
+                apiHistory.size(),
+                FULL_REWRITE.equals(update.action()) ? databaseRowCount : update.rowsToReplace().size(),
+                update.rowsToSave().size(),
+                compareDatabaseDate(latestFromDB, apiHistory),
+                compareDatabaseDate(previousFromDB, apiHistory),
+                describeValueDifference(latestFromDB, apiHistory),
+                describeValueDifference(previousFromDB, apiHistory),
+                update.fullRewriteReason()
         );
     }
 
@@ -456,6 +372,10 @@ public class StockDailyHistoryService {
     }
 
     private void logSymbolUpdate(SymbolUpdateDetail detail) {
+        if (detail.fullRewriteReason() != null) {
+            logger.info("Stock daily history full rewrite: symbol={}, reason={}",
+                    detail.symbol(), detail.fullRewriteReason());
+        }
         logger.info(
                 "Stock daily history symbol update: symbol={}, action={}, dbLatestDate={}, apiLatestDate={}, "
                         + "dbPreviousDate={}, apiPreviousDate={}, dbLatestComparison={}, dbPreviousComparison={}, "
@@ -520,7 +440,8 @@ public class StockDailyHistoryService {
             String databaseLatestComparison,
             String databasePreviousComparison,
             String databaseLatestValueDifference,
-            String databasePreviousValueDifference
+            String databasePreviousValueDifference,
+            String fullRewriteReason
     ) {
     }
 }
